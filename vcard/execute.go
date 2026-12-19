@@ -1,0 +1,246 @@
+package vcard
+
+import (
+	"context"
+	"errors"
+
+	"github.com/gomaja-labs/go-ota/internal/tlv"
+	"github.com/gomaja-labs/go-ota/scp81"
+	"github.com/gomaja-labs/go-ota/script"
+	"github.com/gomaja-labs/go-uicc/apdu"
+	"github.com/gomaja-labs/go-uicc/cat"
+)
+
+// A chain belongs to exactly one receiving application. Remote selections
+// live on a dedicated logical channel. Only safe selection operations are
+// replayed to restore a persistent context after Reset.
+type chain struct {
+	persistent bool
+	compact    bool
+	kvn        byte
+	channel    int
+	selections []apdu.Command
+	loading    *loadState
+	store      []byte
+	storeBlock int
+	pending    []byte
+}
+
+func (c *Card) end(r *route) {
+	old := r.chain
+	r.chain = nil
+	if old != nil && old.channel != 0 {
+		a, err := apdu.CloseChannel(old.channel)
+		if err == nil {
+			_, _ = c.files.Transmit(context.Background(), a)
+		}
+	}
+}
+
+func failure(f script.Format, n int, tag, code byte) ([]byte, error) {
+	if f == script.Indefinite {
+		n = 0
+	}
+	return (script.Response{Format: f, Executed: n, Failure: &script.Failure{Tag: tag, Code: code}}).MarshalBinary()
+}
+
+// Only the ENVELOPE bearer needs a separate queue after Early Response.
+type enqueueAction func(cat.Proactive) error
+
+// TS 102 226 V19.0.0 §§4, 5.2.1.4 and 5.2.2. A malformed object
+// terminates execution at that point. Reset can invalidate a predecessor.
+func (c *Card) execute(ctx context.Context, r *route, kvn byte, b []byte, afterEarly enqueueAction) ([]byte, error) {
+	s, err := script.ParsePrefix(b)
+	bad, _ := errors.AsType[*script.FormatError](err)
+	if err != nil && len(s.Commands) == 0 {
+		c.end(r)
+		f := script.Definite
+		if len(b) > 0 && b[0] == 0xae {
+			f = script.Indefinite
+		}
+		if bad != nil {
+			return failure(f, bad.Index, script.BadFormat, bad.Code)
+		}
+		if len(b) > 0 && b[0]&3 == 0 {
+			return (script.Response{Format: script.Compact, Executed: 1, APDUs: []apdu.Response{status(apdu.SWBadData)}}).MarshalBinary()
+		}
+		return failure(f, 1, script.BadFormat, 2)
+	}
+	var step byte
+	if a := s.Commands[0]; a.Tag == script.Chaining {
+		step = a.Value[0]
+	}
+	switch step {
+	case script.More, script.Last:
+		if r.chain == nil || r.chain.compact || r.chain.kvn != kvn {
+			return failure(s.Format, 1, script.Chaining, 1)
+		}
+	default:
+		// In compact RAM the LOAD context alone spans scripts. Never
+		// carry a T=0 GET RESPONSE or a different KVN's transaction
+		// into a new message (TS 102 226 V19.0.0 §§8.2.1.0, 8.2.1.4).
+		if s.Format == script.Compact && r.chain != nil && r.chain.compact && r.chain.kvn == kvn {
+			r.chain.pending = nil
+			break
+		}
+		c.end(r)
+		if step == script.FirstPersistent && r.kind != scp81.RFM {
+			return failure(s.Format, 1, script.Chaining, 2)
+		}
+		r.chain = &chain{persistent: step == script.FirstPersistent, compact: s.Format == script.Compact, kvn: kvn}
+	}
+	keep := false
+	defer func() {
+		if !keep {
+			c.end(r)
+		}
+	}()
+	for _, a := range s.Commands[:min(2, len(s.Commands))] {
+		if a.IsAction(script.ProactiveSessionIndication) && c.busy {
+			return failure(s.Format, 1, script.ImmediateAction, 1)
+		}
+	}
+	if r.kind == scp81.RFM && r.chain.channel == 0 {
+		sw, err := c.selectRoute(ctx, r)
+		if err != nil {
+			return nil, err
+		}
+		if !sw.Success() {
+			if step != 0 {
+				return failure(s.Format, 1, script.Chaining, 3)
+			}
+			if s.Format == script.Indefinite {
+				return (script.Response{Format: s.Format, APDUs: []apdu.Response{status(sw)}}).MarshalBinary()
+			}
+			return (script.Response{Format: s.Format, Executed: 1, APDUs: []apdu.Response{status(sw)}}).MarshalBinary()
+		}
+	}
+	reply, ok, err := c.run(ctx, r, s, bad, afterEarly)
+	keep = err == nil && ok && (step == script.First || step == script.FirstPersistent || step == script.More ||
+		r.chain.compact && r.chain.loading != nil)
+	return reply, err
+}
+
+func (c *Card) run(ctx context.Context, r *route, s script.Script, bad *script.FormatError, afterEarly enqueueAction) ([]byte, bool, error) {
+	var responses []apdu.Response
+	var early []byte
+	var onError script.Command
+	var count int
+	ok := true
+	// Reserve framing, security header and final block padding. The maximum
+	// SMS submission is 255 segments with a 16-bit concatenation reference.
+	limit := tlv.Max - 32
+	if r.chain.kvn != 0 {
+		limit = 255*133 - 2 - 64
+	}
+	busy := c.busy
+	enqueue := c.queue
+	result := func() ([]byte, error) {
+		out, err := script.Results(s, count, responses)
+		if err != nil {
+			return nil, err
+		}
+		return out.MarshalBinary()
+	}
+	for i, a := range s.Commands {
+		if err := ctx.Err(); err != nil {
+			return nil, false, err
+		}
+		count = i + 1
+		switch a.Tag {
+		case script.ImmediateAction:
+			switch {
+			case a.IsAction(script.EarlyResponse):
+				var err error
+				early, err = result()
+				if err != nil {
+					return nil, false, err
+				}
+				enqueue = afterEarly
+			case !busy && !a.IsAction(script.ProactiveSessionIndication):
+				if err := r.sd.action(a, enqueue); err != nil {
+					return nil, false, err
+				}
+			}
+		case script.ErrorAction:
+			onError = a
+		case script.CAPDU:
+			var reply apdu.Response
+			var err error
+			if r.kind == scp81.RFM {
+				reply, err = c.file(ctx, r, a.APDU, s.Format)
+			} else {
+				reply = c.management(r, a.APDU, s.Format)
+			}
+			if err != nil {
+				return nil, false, err
+			}
+			// TS 102 226 V19.0.0 §§5.1.1, 5.2.1.1. Stop before a further
+			// R-APDU would overflow the response. A partial reply carries 62F1.
+			if len(reply.Data) > limit-7 {
+				reply.Data = reply.Data[:limit-7]
+				reply.SW = 0x62f1
+			}
+			responses = append(responses, reply)
+			if s.Format == script.Indefinite || a.APDU.Le != 0 {
+				limit -= len(reply.Data) + 7
+			}
+			sw := reply.SW
+			if sw == 0x62f1 || !sw.Success() && sw.Category() != apdu.Warning && sw.Category() != apdu.ResponseAvailable && sw.Category() != apdu.CorrectLength {
+				ok = false
+				if !busy && len(onError.Value) > 0 {
+					if err := r.sd.action(onError, enqueue); err != nil {
+						return nil, false, err
+					}
+				}
+			}
+		}
+		if !ok || limit < 7 {
+			break
+		}
+	}
+	if early != nil {
+		return early, ok && bad == nil, nil
+	}
+	if bad != nil && ok && count == len(s.Commands) && limit >= 7 {
+		// In table 5.10 the bad-format object occupies the final slot.
+		// Only case 2 and 4 responses precede it in a definite reply.
+		out := script.Response{Format: s.Format, Failure: &script.Failure{Tag: script.BadFormat, Code: bad.Code}}
+		if s.Format == script.Definite {
+			out.Executed = bad.Index
+			n := 0
+			for _, a := range s.Commands {
+				if a.Tag == script.CAPDU {
+					if a.APDU.Le != 0 {
+						out.APDUs = append(out.APDUs, responses[n])
+					}
+					n++
+				}
+			}
+		} else {
+			out.APDUs = responses
+		}
+		data, err := out.MarshalBinary()
+		return data, false, err
+	}
+	data, err := result()
+	return data, ok, err
+}
+
+func (d *domain) action(a script.Command, enqueue enqueueAction) error {
+	var p cat.Proactive
+	if len(a.Value) == 1 {
+		var ok bool
+		p, ok = d.actions[a.Value[0]]
+		if !ok || script.ValidateAction(a.Tag, p) != nil {
+			return nil
+		}
+	} else {
+		var err error
+		p, err = a.Proactive()
+		if err != nil {
+			return err
+		}
+	}
+	return enqueue(p)
+}
