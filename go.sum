@@ -4,8 +4,8 @@ github.com/gomaja-labs/go-tls-psk v0.0.0-20261223010616-531fe1c57385 h1:2phF4091
 github.com/gomaja-labs/go-tls-psk v0.0.0-20261223010616-531fe1c57385/go.mod h1:r1oK+MOB0WLXHufgwxqJhDdXCzYGqHKXi+knlTCvD54=
 github.com/gomaja-labs/go-uicc v0.0.0-20261223012855-c069180a0a2c h1:u6jctKMsWbnLL8pvRTECw0KMrCkfOkowhztdn3e8jyk=
 github.com/gomaja-labs/go-uicc v0.0.0-20261223012855-c069180a0a2c/go.mod h1:/k9b930bGwdcW9jsM+ujfaixUBjCpT85XU9D74knNqo=
-github.com/gomaja/go-sms v0.0.0-20261219022123-a0c310140778 h1:dpyYKIGOFqCXnZAeVmnyor6jNU35tIPQT+kf783lvG4=
-github.com/gomaja/go-sms v0.0.0-20261219022123-a0c310140778/go.mod h1:nmWk00DAPX0Jkg+l8TvEEPg5DqDgoheohi1ZasxN+N8=
+github.com/gomaja/go-sms v0.0.0-20261223000457-46043c0a60e9 h1:Yeg7rY7gyWcQxNOnBgKR9U2L0QfUk11xf7qRkNV/q3s=
+github.com/gomaja/go-sms v0.0.0-20261223000457-46043c0a60e9/go.mod h1:nmWk00DAPX0Jkg+l8TvEEPg5DqDgoheohi1ZasxN+N8=
 github.com/stretchr/testify v1.12.1 h1:EuwCh5fleGS7H32xRwO3wRGT7DxrDhLAT6FF8MpWDWE=
 github.com/stretchr/testify v1.12.1/go.mod h1:MDEgiDPPsNp5cuIrHPPCyornHKgEVbtFUmoNlxoYthg=
 go.yaml.in/yaml/v3 v3.0.5 h1:N6y/pJk8buWs9NY5ERU2HSMfm+IuD/OtfdAnq6kESPw=
