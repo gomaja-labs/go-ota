@@ -83,13 +83,102 @@ func StoreData(values []cmd.DGI, budget ...int) ([]script.Script, error) {
 	if len(budget) == 1 {
 		maxBytes = budget[0]
 	}
+	commands, err := cmd.StoreDGIs(values, 255)
+	if err != nil {
+		return nil, err
+	}
+	if len(commands) > 1 {
+		commands, err = fitStoreData(values, commands, maxBytes)
+		if err != nil {
+			return nil, err
+		}
+	}
+	scripts, err := pack(script.Definite, commands, maxBytes)
+	if !errors.Is(err, ErrBudget) {
+		return scripts, err
+	}
 	limit := blockLimit(script.Definite, maxBytes, false)
 	if limit < 1 {
 		return nil, ErrBudget
 	}
-	commands, err := cmd.StoreDGIs(values, limit)
+	commands, err = cmd.StoreDGIs(values, limit)
 	if err != nil {
 		return nil, err
 	}
 	return pack(script.Definite, commands, maxBytes)
+}
+
+// ETSI TS 101 220 V19.1.0 §7.1.2. With a five-byte short APDU header
+// the three BER length forms fit 122, 250 and 255 data bytes, costing
+// 7, 8 and 9 bytes of framing respectively. Keep the usual full blocks
+// unless a different split can avoid chaining.
+func fitStoreData(values []cmd.DGI, full []apdu.Command, budget int) ([]apdu.Command, error) {
+	size, body := 0, 0
+	for _, a := range full {
+		size += len(a.Data)
+		body += objectSize(5 + len(a.Data))
+	}
+	if objectSize(body) <= budget || objectSize(size+7*len(full)) > budget {
+		return full, nil
+	}
+
+	// A block boundary may fall inside a value, never inside its DGI
+	// identifier or length. Record how far to back up at each such cut.
+	data := make([]byte, 0, size)
+	back := make([]byte, size+1)
+	for _, v := range values {
+		b, err := v.MarshalBinary()
+		if err != nil {
+			return nil, err
+		}
+		for i := 1; i < len(b)-len(v.Data); i++ {
+			back[len(data)+i] = byte(i)
+		}
+		data = append(data, b...)
+	}
+
+	// For each block count and framing cost only the furthest legal cut
+	// matters. A later start can reach at least as far with the same cap.
+	// Index rows by the extra length octets above seven per command.
+	type cut struct {
+		end  int
+		prev *cut
+	}
+	row := []cut{{}}
+	for n := 1; n <= 256 && objectSize(size+7*n) <= budget; n++ {
+		next := make([]cut, 2*n+1)
+		// Prefer fuller leading blocks when two splits cost the same.
+		for j := len(row) - 1; j >= 0; j-- {
+			if n > 1 && row[j].end == 0 {
+				continue
+			}
+			for extra, limit := range [...]int{122, 250, 255} {
+				end := min(size, row[j].end+limit)
+				end -= int(back[end])
+				if end > next[j+extra].end {
+					next[j+extra] = cut{end, &row[j]}
+				}
+			}
+		}
+		for extra, last := range next {
+			if last.end != size || objectSize(size+7*n+extra) > budget {
+				continue
+			}
+			out := make([]apdu.Command, n)
+			for i := n - 1; i >= 0; i-- {
+				a, err := cmd.StoreData(cmd.StoreBlock{
+					Number: byte(i), Last: i == n-1, Format: cmd.FormatDGI,
+					Data: data[last.prev.end:last.end],
+				})
+				if err != nil {
+					return nil, err
+				}
+				out[i] = a
+				last = *last.prev
+			}
+			return out, nil
+		}
+		row = next
+	}
+	return full, nil
 }

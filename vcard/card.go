@@ -98,6 +98,7 @@ type route struct {
 	kind     scp81.Kind
 	app, adf aid.AID
 	chain    *chain
+	reserved bool // suspended SCP81 script, including between POST attempts
 	cursor   cursor
 }
 
@@ -114,6 +115,8 @@ type Card struct {
 	domains   map[aid.AID]*domain
 	routes    map[aid.TAR]*route
 	collector smspp.Collector
+	afterSMS  scriptTail
+	submits   int // queued SEND SHORT MESSAGE receipt segments awaiting FETCH
 	busy      bool
 	triggers  []Request
 	epoch     uint64
@@ -142,7 +145,7 @@ func New(files *sim.Card, domains ...Domain) (*Card, error) {
 			return nil, err
 		}
 	}
-	c.terminal.SetSecurityDomain(c)
+	c.terminal.SetSecurityDomain(terminalDomain{c})
 	return c, nil
 }
 
@@ -279,6 +282,8 @@ func (c *Card) Reset() {
 			d.active = nil
 		}
 	}
+	c.discardSMS()
+	c.submits = 0
 	c.files.Reset()
 	c.terminal.Reset()
 	c.collector.Reset()
@@ -287,6 +292,7 @@ func (c *Card) Reset() {
 	c.busy = false
 	for _, r := range c.routes {
 		r.cursor = cursor{}
+		r.reserved = false
 		if r.chain != nil && r.chain.persistent && r.chain.kvn != 0 {
 			r.chain.channel = 0
 		} else {
@@ -310,26 +316,48 @@ func (c *Card) Transmit(ctx context.Context, a apdu.Command) (apdu.Response, err
 	if err := ctx.Err(); err != nil {
 		return apdu.Response{}, err
 	}
-	pending := c.pending
-	c.pending = nil
-	toolkit := a.CLA == 0x80 && (a.INS == apdu.INSEnvelope || a.INS == apdu.INSFetch || a.INS == apdu.INSTerminalResponse) || a.CLA == 0 && a.INS == apdu.INSGetResponse && c.continuation
-	c.continuation = false
-	if toolkit {
-		// ENVELOPE takes mu in the callback. Serialize FETCH and terminal
-		// responses with any concurrent administration session queuing CAT.
-		if a.INS != apdu.INSEnvelope {
-			c.mu.Lock()
-			defer c.mu.Unlock()
-		}
-		r, err := c.terminal.Transmit(ctx, a)
-		c.continuation = r.SW.MoreData() || r.SW.SW1() == 0x6c && a.INS == apdu.INSGetResponse
-		if err == nil && a.INS == apdu.INSTerminalResponse && r.SW.Success() {
-			c.busy = r.SW.SW1() == 0x91
-		}
-		return r, err
-	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	get := a.CLA == 0 && a.INS == apdu.INSGetResponse && c.continuation
+	// ETSI TS 102 226 V19.0.0 §5.2.1.2. An intervening APDU would
+	// discard the terminal's pending receipt, including after 6Cxx.
+	if c.continuation {
+		if !get {
+			return status(apdu.SWBusy), nil
+		}
+		// Reject malformed requests before they consume the continuation
+		// (ETSI TS 102 221 V18.4.0 §12.1.1.2, table 12.1).
+		if a.P1 != 0 || a.P2 != 0 {
+			return status(apdu.SWBadParameters), nil
+		}
+		if len(a.Data) != 0 || a.Le == 0 {
+			return status(apdu.SWWrongLength), nil
+		}
+	}
+	pending := c.pending
+	c.pending = nil
+	envelope := a.CLA == 0x80 && a.INS == apdu.INSEnvelope
+	if !get && !envelope && c.submits == 0 {
+		if err := c.resume(ctx, &c.afterSMS); err != nil {
+			return apdu.Response{}, err
+		}
+	}
+	if get || envelope || a.CLA == 0x80 && (a.INS == apdu.INSFetch || a.INS == apdu.INSTerminalResponse) {
+		r, err := c.terminal.Transmit(ctx, a)
+		if err != nil {
+			return r, err
+		}
+		c.continuation = r.SW.MoreData() || get && r.SW.SW1() == 0x6c
+		if a.INS == apdu.INSFetch && r.SW.Success() && c.submits > 0 {
+			if p, err := cat.ParseProactive(r.Data); err == nil && p.Details.Type == cat.CmdSendSM {
+				c.submits--
+			}
+		}
+		if a.INS == apdu.INSTerminalResponse && r.SW.Success() {
+			c.busy = r.SW.SW1() == 0x91
+		}
+		return r, nil
+	}
 	for _, r := range c.routes {
 		if r.chain == nil || r.chain.channel == 0 {
 			continue

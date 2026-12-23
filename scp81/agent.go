@@ -30,12 +30,18 @@ type Agent struct {
 	// headers. Non-positive values select one second (RFC 9110 §10.1.1).
 	ContinueTimeout time.Duration
 	Execute         func(context.Context, Message) (Result, error)
+	// AfterResult runs after a successful result POST, including a retry,
+	// before processing the reply's next command or closing the session.
+	AfterResult func(context.Context) error
+	// OnResultRetry runs before session release when the result POST
+	// is retained for another connection.
+	OnResultRetry func()
 	// PSKIdentity, when set by a trigger, pins the client identity for
 	// RunPSK (Amendment B v1.1.3 §§3.3.2 and 3.7.3).
 	PSKIdentity string
 	// BeginSession optionally reserves card resources for one connection.
-	// Return a context canceled on card reset and a release function that
-	// drops the command session on every exit, including transport failure.
+	// Return a context canceled on card reset and a release function
+	// called on every exit, including transport failure.
 	BeginSession func(context.Context) (context.Context, func(), error)
 
 	mu      sync.Mutex
@@ -49,17 +55,23 @@ func (a *Agent) acquire(ctx context.Context) (context.Context, func(), error) {
 	if !a.mu.TryLock() {
 		return nil, nil, ErrSession
 	}
-	if a.BeginSession == nil {
-		return ctx, a.mu.Unlock, nil
+	var release func()
+	if a.BeginSession != nil {
+		var err error
+		ctx, release, err = a.BeginSession(ctx)
+		if err != nil {
+			a.mu.Unlock()
+			return nil, nil, err
+		}
 	}
-	scoped, release, err := a.BeginSession(ctx)
-	if err != nil {
-		a.mu.Unlock()
-		return nil, nil, err
-	}
-	return scoped, func() {
+	return ctx, func() {
 		defer a.mu.Unlock()
-		release()
+		if release != nil {
+			defer release()
+		}
+		if a.pending != nil && a.pending.ScriptStatus != "" && a.OnResultRetry != nil {
+			a.OnResultRetry()
+		}
 	}, nil
 }
 
@@ -120,7 +132,8 @@ func (a *Agent) run(ctx context.Context, c net.Conn) error {
 				return ErrSession
 			}
 		}
-		for range a.Profile.rounds() {
+		rounds := a.Profile.rounds()
+		for i := range rounds {
 			a.pending = nil
 			wire, err := a.Profile.Marshal(req)
 			if err != nil {
@@ -133,6 +146,18 @@ func (a *Agent) run(ctx context.Context, c net.Conn) error {
 					a.pending = &req
 				}
 				return err
+			}
+			// Amendment B v1.2 §§3.4–3.5. Only a final successful reply
+			// acknowledges a result, even if it also carries a new script.
+			if req.ScriptStatus != "" && a.AfterResult != nil {
+				if err := a.AfterResult(ctx); err != nil {
+					return err
+				}
+			}
+			// Amendment B v1.2 §§3.4–3.5. Reserve the next POST before
+			// executing a command whose result the server requested.
+			if reply.NextURI != "" && i+1 == rounds {
+				return ErrLimit
 			}
 			req = Message{From: a.From, Host: a.Host, URI: reply.NextURI}
 			if reply.Code == 200 {

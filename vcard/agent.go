@@ -25,19 +25,38 @@ type AgentOptions struct {
 // media type changes (Amendment B v1.1.3 §3.6). An omitted RAM target
 // and an explicit target count as different sessions even for the same SD.
 type administration struct {
-	cancel context.CancelFunc
-	route  *route
-	target aid.AID
+	cancel    context.CancelFunc
+	route     *route
+	target    aid.AID
+	after     scriptTail
+	retry     bool
+	delivered bool
 }
 
 func (c *Card) endCommand(s *administration) {
 	if r := s.route; r != nil {
+		r.reserved = false
+		s.after = scriptTail{}
+		s.delivered = false
 		if r.chain != nil && r.chain.kvn == 0 {
 			c.end(r)
 		}
 		r.cursor = cursor{}
 		s.route = nil
 	}
+}
+
+// ETSI TS 102 226 V19.0.0 §5.2.1.2. Keep the route reserved if
+// cancellation interrupts the suffix after the server accepted the POST.
+func (c *Card) finishResult(ctx context.Context, s *administration) error {
+	r := s.after.route
+	if r == nil {
+		return nil
+	}
+	err := c.resume(ctx, &s.after)
+	s.delivered = s.after.route != nil
+	r.reserved = s.delivered
+	return err
 }
 
 // Agent binds SCP81 execution to one provisioned Security Domain. Use
@@ -88,18 +107,44 @@ func (c *Card) Agent(id aid.AID, opts AgentOptions) (*scp81.Agent, error) {
 		if d.active != nil || c.epoch != epoch {
 			return nil, nil, scp81.ErrSession
 		}
+		if s.delivered {
+			// Finish interrupted local work without repeating its POST.
+			err := c.finishResult(ctx, s)
+			if !s.delivered {
+				c.endCommand(s)
+			}
+			if err != nil {
+				return nil, nil, err
+			}
+		}
+		s.retry = false
 		scoped, cancel := context.WithCancel(ctx)
 		s.cancel = cancel
 		d.active = s
 		return scoped, func() {
-			cancel()
+			defer cancel()
 			c.mu.Lock()
 			defer c.mu.Unlock()
 			if d.active == s {
-				c.endCommand(s)
+				if !s.retry && !s.delivered {
+					c.endCommand(s)
+				}
 				d.active = nil
 			}
 		}, nil
+	}
+	a.OnResultRetry = func() {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		s.retry = s.after.route != nil
+	}
+	a.AfterResult = func(ctx context.Context) error {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		if d.active != s {
+			return scp81.ErrSession
+		}
+		return c.finishResult(ctx, s)
 	}
 	a.Execute = func(ctx context.Context, m scp81.Message) (scp81.Result, error) {
 		c.mu.Lock()
@@ -107,8 +152,11 @@ func (c *Card) Agent(id aid.AID, opts AgentOptions) (*scp81.Agent, error) {
 		if err := ctx.Err(); err != nil {
 			return scp81.Result{}, err
 		}
-		if d.active != s {
+		if d.active != s || s.after.route != nil {
 			return scp81.Result{}, scp81.ErrSession
+		}
+		if err := c.resume(ctx, &c.afterSMS); err != nil {
+			return scp81.Result{}, err
 		}
 		if s.route != nil && (s.target != m.Target || s.route.kind != m.Kind) {
 			c.endCommand(s)
@@ -139,6 +187,9 @@ func (c *Card) Agent(id aid.AID, opts AgentOptions) (*scp81.Agent, error) {
 		if selected == nil {
 			return scp81.Result{Status: scp81.UnknownApplication}, nil
 		}
+		if selected.reserved {
+			return scp81.Result{}, scp81.ErrSession
+		}
 		s.route, s.target = selected, m.Target
 		// Authentication and routing succeeded. An unknown template tag
 		// belongs in the application response (TS 102 226 V19.0.0 §5.2.2,
@@ -152,9 +203,18 @@ func (c *Card) Agent(id aid.AID, opts AgentOptions) (*scp81.Agent, error) {
 			b, err := failure(format, 1, script.BadFormat, 1)
 			return scp81.Result{Status: scp81.Delivered, Body: b}, err
 		}
-		b, err := c.execute(ctx, selected, 0, m.Body, c.queue)
+		b, err := c.execute(ctx, selected, 0, m.Body, &s.after)
 		if err != nil {
 			return scp81.Result{}, err
+		}
+		if s.after.route != nil {
+			selected.reserved = true
+			// Amendment B v1.2 §3.4. A terminal script has no result POST.
+			if m.NextURI == "" {
+				if err := c.finishResult(ctx, s); err != nil {
+					return scp81.Result{}, err
+				}
+			}
 		}
 		return scp81.Result{Status: scp81.Delivered, Body: b}, nil
 	}

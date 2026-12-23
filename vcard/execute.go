@@ -44,12 +44,54 @@ func failure(f script.Format, n int, tag, code byte) ([]byte, error) {
 	return (script.Response{Format: f, Executed: n, Failure: &script.Failure{Tag: tag, Code: code}}).MarshalBinary()
 }
 
-// Only the ENVELOPE bearer needs a separate queue after Early Response.
-type enqueueAction func(cat.Proactive) error
+// A suspended script owns its original selection and action policy.
+// ParsePrefix copied all values, so the decrypted packet can be cleared.
+type scriptTail struct {
+	route   *route
+	chain   *chain
+	step    byte
+	rest    script.Script
+	bad     *script.FormatError
+	busy    bool
+	onError script.Command
+}
+
+func (c *Card) resume(ctx context.Context, pending *scriptTail) error {
+	if c.continuation {
+		return errors.New("vcard: receipt still awaiting GET RESPONSE")
+	}
+	if c.submits > 0 {
+		return errors.New("vcard: receipt still awaiting FETCH")
+	}
+	if pending.route == nil {
+		return nil
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	r := pending.route
+	if r.chain != pending.chain {
+		return scp81.ErrSession
+	}
+	_, ok, err := c.run(ctx, r, pending.rest, pending.bad, pending)
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return err
+	}
+	if err != nil || !ok || !continues(r, pending.step) {
+		c.end(r)
+	}
+	*pending = scriptTail{}
+	return err
+}
+
+func continues(r *route, step byte) bool {
+	return step == script.First || step == script.FirstPersistent || step == script.More ||
+		r.chain.compact && r.chain.loading != nil
+}
 
 // TS 102 226 V19.0.0 §§4, 5.2.1.4 and 5.2.2. A malformed object
 // terminates execution at that point. Reset can invalidate a predecessor.
-func (c *Card) execute(ctx context.Context, r *route, kvn byte, b []byte, afterEarly enqueueAction) ([]byte, error) {
+func (c *Card) execute(ctx context.Context, r *route, kvn byte, b []byte, tail *scriptTail) ([]byte, error) {
 	s, err := script.ParsePrefix(b)
 	bad, _ := errors.AsType[*script.FormatError](err)
 	if err != nil && len(s.Commands) == 0 {
@@ -115,15 +157,18 @@ func (c *Card) execute(ctx context.Context, r *route, kvn byte, b []byte, afterE
 			return (script.Response{Format: s.Format, Executed: 1, APDUs: []apdu.Response{status(sw)}}).MarshalBinary()
 		}
 	}
-	reply, ok, err := c.run(ctx, r, s, bad, afterEarly)
-	keep = err == nil && ok && (step == script.First || step == script.FirstPersistent || step == script.More ||
-		r.chain.compact && r.chain.loading != nil)
+	reply, ok, err := c.run(ctx, r, s, bad, tail)
+	if tail.route != nil {
+		tail.step = step
+		keep = true
+	} else {
+		keep = err == nil && ok && continues(r, step)
+	}
 	return reply, err
 }
 
-func (c *Card) run(ctx context.Context, r *route, s script.Script, bad *script.FormatError, afterEarly enqueueAction) ([]byte, bool, error) {
+func (c *Card) run(ctx context.Context, r *route, s script.Script, bad *script.FormatError, tail *scriptTail) ([]byte, bool, error) {
 	var responses []apdu.Response
-	var early []byte
 	var onError script.Command
 	var count int
 	ok := true
@@ -134,7 +179,10 @@ func (c *Card) run(ctx context.Context, r *route, s script.Script, bad *script.F
 		limit = 255*133 - 2 - 64
 	}
 	busy := c.busy
-	enqueue := c.queue
+	resuming := tail.route != nil
+	if resuming {
+		busy, onError = tail.busy, tail.onError
+	}
 	result := func() ([]byte, error) {
 		out, err := script.Results(s, count, responses)
 		if err != nil {
@@ -143,6 +191,12 @@ func (c *Card) run(ctx context.Context, r *route, s script.Script, bad *script.F
 		return out.MarshalBinary()
 	}
 	for i, a := range s.Commands {
+		if resuming {
+			// A cancelled command can be retried with the same selection,
+			// partial STORE DATA and error action, without replaying writes.
+			tail.rest.Commands = s.Commands[i:]
+			tail.onError = onError
+		}
 		if err := ctx.Err(); err != nil {
 			return nil, false, err
 		}
@@ -151,14 +205,18 @@ func (c *Card) run(ctx context.Context, r *route, s script.Script, bad *script.F
 		case script.ImmediateAction:
 			switch {
 			case a.IsAction(script.EarlyResponse):
-				var err error
-				early, err = result()
-				if err != nil {
-					return nil, false, err
+				// TS 102 226 V19.0.0 §5.2.1.2. Return through the
+				// bearer before executing any following command TLV.
+				data, err := result()
+				if err == nil && count < len(s.Commands) {
+					*tail = scriptTail{
+						route: r, chain: r.chain, busy: busy, onError: onError, bad: bad,
+						rest: script.Script{Format: s.Format, Commands: s.Commands[count:]},
+					}
 				}
-				enqueue = afterEarly
+				return data, bad == nil, err
 			case !busy && !a.IsAction(script.ProactiveSessionIndication):
-				if err := r.sd.action(a, enqueue); err != nil {
+				if err := r.sd.action(a, c.queue); err != nil {
 					return nil, false, err
 				}
 			}
@@ -175,21 +233,23 @@ func (c *Card) run(ctx context.Context, r *route, s script.Script, bad *script.F
 			if err != nil {
 				return nil, false, err
 			}
-			// TS 102 226 V19.0.0 §§5.1.1, 5.2.1.1. Stop before a further
-			// R-APDU would overflow the response. A partial reply carries 62F1.
-			if len(reply.Data) > limit-7 {
-				reply.Data = reply.Data[:limit-7]
-				reply.SW = 0x62f1
-			}
-			responses = append(responses, reply)
-			if s.Format == script.Indefinite || a.APDU.Le != 0 {
-				limit -= len(reply.Data) + 7
+			if !resuming {
+				// TS 102 226 V19.0.0 §§5.1.1, 5.2.1.1. Stop before a further
+				// R-APDU would overflow the response. A partial reply carries 62F1.
+				if len(reply.Data) > limit-7 {
+					reply.Data = reply.Data[:limit-7]
+					reply.SW = 0x62f1
+				}
+				responses = append(responses, reply)
+				if s.Format == script.Indefinite || a.APDU.Le != 0 {
+					limit -= len(reply.Data) + 7
+				}
 			}
 			sw := reply.SW
 			if sw == 0x62f1 || !sw.Success() && sw.Category() != apdu.Warning && sw.Category() != apdu.ResponseAvailable && sw.Category() != apdu.CorrectLength {
 				ok = false
 				if !busy && len(onError.Value) > 0 {
-					if err := r.sd.action(onError, enqueue); err != nil {
+					if err := r.sd.action(onError, c.queue); err != nil {
 						return nil, false, err
 					}
 				}
@@ -199,8 +259,9 @@ func (c *Card) run(ctx context.Context, r *route, s script.Script, bad *script.F
 			break
 		}
 	}
-	if early != nil {
-		return early, ok && bad == nil, nil
+	if resuming {
+		// No second response, even for a malformed suffix.
+		return nil, ok && bad == nil, nil
 	}
 	if bad != nil && ok && count == len(s.Commands) && limit >= 7 {
 		// In table 5.10 the bad-format object occupies the final slot.
@@ -227,7 +288,7 @@ func (c *Card) run(ctx context.Context, r *route, s script.Script, bad *script.F
 	return data, ok, err
 }
 
-func (d *domain) action(a script.Command, enqueue enqueueAction) error {
+func (d *domain) action(a script.Command, enqueue func(cat.Proactive) error) error {
 	var p cat.Proactive
 	if len(a.Value) == 1 {
 		var ok bool

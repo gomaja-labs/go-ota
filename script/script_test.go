@@ -117,3 +117,20 @@ func TestMalformed(t *testing.T) {
 		t.Fatal("mask")
 	}
 }
+
+func BenchmarkParsePrefix(b *testing.B) {
+	builder := New(Definite)
+	for range 64 {
+		builder.APDU(selectEF).APDU(read)
+	}
+	wire, err := builder.Bytes()
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		if _, err := ParsePrefix(wire); err != nil {
+			b.Fatal(err)
+		}
+	}
+}

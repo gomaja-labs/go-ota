@@ -54,6 +54,9 @@ func FuzzDownload(f *testing.F) {
 				t.Fatal(err)
 			}
 		}
+		if err := c.Resume(t.Context()); err != nil {
+			t.Fatal(err)
+		}
 		c.Reset()
 		if n, _ := c.Counter(d.AID, 1); n != 1 {
 			t.Fatal(n)

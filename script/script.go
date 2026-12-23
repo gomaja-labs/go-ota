@@ -139,50 +139,50 @@ func MatchSW(got, want, mask apdu.StatusWord) bool { return (got^want)&mask == 0
 
 type validation struct{ chain, early bool }
 
-func (v *validation) value(c Command, i int) ([]byte, error) {
+func (v *validation) check(c Command, i int) error {
 	if c.Tag == CAPDU {
 		if len(c.Value) > 0 || apdu.Channel(c.APDU.CLA) != 0 {
-			return nil, ErrScript
+			return ErrScript
 		}
-		return c.APDU.MarshalBinary()
+		return nil
 	}
 	a := c.APDU
 	if a.CLA|a.INS|a.P1|a.P2 != 0 || a.Le != 0 || len(a.Data) != 0 || a.Extended {
-		return nil, ErrScript
+		return ErrScript
 	}
 	val := c.Value
 	switch c.Tag {
 	case Chaining:
 		if i != 0 || len(val) != 1 || val[0] != First && val[0] != FirstPersistent && val[0] != More && val[0] != Last {
-			return nil, ErrScript
+			return ErrScript
 		}
 		v.chain = true
 	case ImmediateAction, ErrorAction:
 		switch {
 		case len(val) == 0:
 			if c.Tag != ErrorAction {
-				return nil, ErrScript
+				return ErrScript
 			}
 		case len(val) > 1:
 			if _, err := c.Proactive(); err != nil {
-				return nil, err
+				return err
 			}
 		case c.IsAction(ProactiveSessionIndication):
 			if i != 0 && (i != 1 || !v.chain) {
-				return nil, ErrScript
+				return ErrScript
 			}
 		case c.IsAction(EarlyResponse):
 			if v.early {
-				return nil, ErrScript
+				return ErrScript
 			}
 			v.early = true
 		case val[0] == 0 || val[0] > 127:
-			return nil, ErrScript
+			return ErrScript
 		}
 	default:
-		return nil, ErrScript
+		return ErrScript
 	}
-	return val, nil
+	return nil
 }
 
 func wrap(f Format, tag byte, body []byte) ([]byte, error) {
@@ -223,9 +223,16 @@ func (s Script) MarshalBinary() ([]byte, error) {
 	var v validation
 	var body []byte
 	for i, c := range s.Commands {
-		value, err := v.value(c, i)
-		if err != nil {
+		if err := v.check(c, i); err != nil {
 			return nil, fmt.Errorf("command %d: %w", i+1, err)
+		}
+		value := c.Value
+		if c.Tag == CAPDU {
+			var err error
+			value, err = c.APDU.MarshalBinary()
+			if err != nil {
+				return nil, fmt.Errorf("command %d: %w", i+1, err)
+			}
 		}
 		body = tlv.Append(body, c.Tag, value)
 		if len(body) > tlv.Max {
@@ -306,7 +313,7 @@ func ParsePrefix(b []byte) (Script, error) {
 		default:
 			return s, &FormatError{i + 1, 1}
 		}
-		if _, err = v.value(c, i); err != nil {
+		if err := v.check(c, i); err != nil {
 			return s, &FormatError{i + 1, 2}
 		}
 		s.Commands = append(s.Commands, c)
