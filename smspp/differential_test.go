@@ -166,3 +166,51 @@ func FuzzSMSPP(f *testing.F) {
 		}
 	})
 }
+
+// Exercise both concatenation reference widths (3GPP TS 23.040 V20.1.0
+// §§9.2.3.24.1, 9.2.3.24.8), including reordering and retransmissions.
+func FuzzSMSPPMultipart(f *testing.F) {
+	f.Add(bytes.Repeat([]byte{1, 2, 3}, 46), []byte{1, 1, 0}, false)
+	f.Add(bytes.Repeat([]byte{0, 1, 2, 3, 4}, 80), []byte{2, 0, 2, 1}, true)
+	f.Fuzz(func(t *testing.T, data, order []byte, wide bool) {
+		if len(data) < 138 || len(data) > 255*133-2 {
+			return
+		}
+		opts := Options{Originator: "+12025550123", Reference: 42, Ref16Bit: wide}
+		if wide {
+			opts.Reference = 0x1234
+		}
+		parts, err := Deliver(data, opts)
+		if err != nil || len(parts) < 2 {
+			t.Fatalf("got %d parts: %v", len(parts), err)
+		}
+		var c Collector
+		seen := make([]bool, len(parts))
+		remaining := len(parts)
+		add := func(i int) {
+			if !seen[i] {
+				seen[i] = true
+				remaining--
+			}
+			got, complete, err := c.Add(parts[i])
+			if err != nil || complete != (remaining == 0) || !complete && got != nil {
+				t.Fatalf("part %d, %d missing: complete=%t, %v", i, remaining, complete, err)
+			}
+			if complete && !bytes.Equal(got, data) {
+				t.Fatalf("reassembled %d bytes, want original %d bytes", len(got), len(data))
+			}
+		}
+		for _, x := range order[:min(len(order), 2*len(parts))] {
+			add(int(x) % len(parts))
+			if remaining == 0 {
+				return
+			}
+		}
+		// Always reach completion, even when the fuzzed order omits parts.
+		for i := range parts {
+			if !seen[i] {
+				add(i)
+			}
+		}
+	})
+}

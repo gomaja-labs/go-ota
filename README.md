@@ -30,7 +30,7 @@ the original and the new image.
 | [smspp](smspp) | `CapacityFor`, `Deliver`, `EnvelopeSMSPP`, `DeliverReport`, `Submit` and reassembly |
 | [push](push) | `PushCommand` and profile-specific `Trigger.Encode` and `Parse` |
 | [scp81](scp81) | HTTP `Message`, `Profile`, incremental `Decoder`, `Server` and `Agent` |
-| [vcard](vcard) | `New`, `Transmit`, `Download`, `Requests` and `Agent` on a `go-uicc/sim` filesystem |
+| [vcard](vcard) | `New`, `Transmit`, `Download`, `Resume`, `Requests` and `Agent` on a `go-uicc/sim` filesystem |
 | [cmd/ota](cmd/ota) | Offline hex trace and packet tool |
 
 ## SMS-PP delivery and recovery
@@ -133,9 +133,15 @@ unchanged. RFM commands require a target AID. See
   terminal traffic. Each domain owns its routes, AES key sets, counters,
   DGI values and registry. A private CAT front end avoids re-entering the
   filesystem during ENVELOPE. `Download` bypasses the TPDU and CAT steps
-  and returns a raw report and any MO TPDUs directly. In an ENVELOPE flow
-  with Early Response, the terminal fetches every SEND SHORT MESSAGE for
-  the receipt before subsequent proactive commands such as REFRESH.
+  and returns a raw report and any MO TPDUs directly.
+- Early Response interrupts the script. After delivering the receipt from
+  `Download`, call `Card.Resume(ctx)` to run the remaining commands once.
+  A subsequent command also resumes them automatically. `Reset` discards
+  suspended work. In an ENVELOPE flow, the terminal must complete GET
+  RESPONSE and fetch every SEND SHORT MESSAGE carrying the receipt first.
+  When SCP81 requests a result POST, the route stays reserved until the
+  server acknowledges it. Reuse the same agent after a transport failure
+  to retry the POST, or reset the card to abandon suspended work.
 - `Reset` preserves installed state and counters. State is in memory only.
   CAP loading checks components, block ordering and the load digest. The
   simulator models the registry and management commands. It does not run

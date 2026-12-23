@@ -144,11 +144,16 @@ func TestTerminalScript(t *testing.T) {
 func TestResumeAfterInterruption(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
 	defer cancel()
-	var calls atomic.Int32
+	var calls, retries, acknowledgements atomic.Int32
 	a := Agent{From: "card", Host: "ras", URI: "/start", Execute: func(_ context.Context, m Message) (Result, error) {
 		calls.Add(1)
 		return Result{Body: []byte("previous result")}, nil
 	}}
+	a.OnResultRetry = func() { retries.Add(1) }
+	a.AfterResult = func(context.Context) error {
+		acknowledgements.Add(1)
+		return nil
+	}
 	s, c := net.Pipe()
 	done := make(chan error, 1)
 	go func() {
@@ -169,6 +174,9 @@ func TestResumeAfterInterruption(t *testing.T) {
 	if err := <-done; err != nil || first == nil {
 		t.Fatal(err, first)
 	}
+	if retries.Load() != 1 || acknowledgements.Load() != 0 {
+		t.Fatal("lost POST", retries.Load(), acknowledgements.Load())
+	}
 	s2, c2 := net.Pipe()
 	defer func() { _ = s2.Close() }()
 	defer func() { _ = c2.Close() }()
@@ -185,6 +193,9 @@ func TestResumeAfterInterruption(t *testing.T) {
 	}
 	if err := <-done; err != nil || calls.Load() != 1 {
 		t.Fatal(err, calls.Load())
+	}
+	if retries.Load() != 1 || acknowledgements.Load() != 1 {
+		t.Fatal("retried POST", retries.Load(), acknowledgements.Load())
 	}
 }
 
@@ -216,6 +227,36 @@ func TestCancellationAndRejection(t *testing.T) {
 		_ = s.Close()
 		if err == nil || bad == "" && !errors.Is(err, context.Canceled) {
 			t.Fatal(err)
+		}
+	}
+}
+
+func TestAgentLastRound(t *testing.T) {
+	for _, next := range []string{"/result", ""} {
+		ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+		server, client := net.Pipe()
+		calls := 0
+		a := Agent{
+			Profile: Profile{MaxRounds: 1}, Host: "ras.example", URI: "/a", From: "test",
+			Execute: func(context.Context, Message) (Result, error) {
+				calls++
+				return Result{Body: []byte("result")}, nil
+			},
+		}
+		wire, err := (Message{Code: 200, Kind: RAM, Body: []byte("command"), NextURI: next}).MarshalBinary()
+		if err != nil {
+			t.Fatal(err)
+		}
+		result := make(chan error, 1)
+		go func() { result <- a.Run(ctx, client) }()
+		receiveHTTP(t, server, initial+"\r\n")
+		sendHTTP(t, server, string(wire))
+		err = <-result
+		cancel()
+		_ = server.Close()
+		_ = client.Close()
+		if next != "" && (!errors.Is(err, ErrLimit) || calls != 0) || next == "" && (err != nil || calls != 1) {
+			t.Errorf("NextURI %q: %d executions, %v", next, calls, err)
 		}
 	}
 }

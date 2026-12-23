@@ -82,8 +82,8 @@ func TestMutations(t *testing.T) {
 		{"trigger-format", "vcard/download.go", "push.Parse(cmd.Data, r.sd.profile); e == nil", "push.Parse(cmd.Data, r.sd.profile); e != nil", "TestMalformedPushReceipt"},
 		{"admin-format", "vcard/agent.go", "failure(format, 1, script.BadFormat, 1)", "failure(format, 1, script.BadFormat, 2)", "TestAdminBadFormat"},
 		{"isd-r-format", "vcard/agent.go", "a.Profile.ReportUnknownTemplate = true", "a.Profile.ReportUnknownTemplate = false", "TestISDRUnknownTemplate"},
-		{"response-before-refresh", "vcard/execute.go", "enqueue = afterEarly", "enqueue = c.queue", "TestEarlyResponseSubmission"},
-		{"early-error-action", "vcard/execute.go", "r.sd.action(onError, enqueue)", "r.sd.action(onError, c.queue)", "TestEarlyResponseErrorAction"},
+		{"response-before-refresh", "vcard/execute.go", "busy, onError = tail.busy, tail.onError", "busy, onError = c.busy, tail.onError", "TestEarlyResponseSubmission"},
+		{"early-error-action", "vcard/execute.go", "if !busy && len(onError.Value) > 0", "if !c.busy && len(onError.Value) > 0", "TestEarlyResponseErrorAction"},
 		{"unused-cipher-route", "vcard/download.go", "SPI: f.SPI, KIc: f.KIc", "SPI: scp80.SPI{0x16, 9}, KIc: f.KIc", "TestUnusedCipherKeyRoute"},
 		{"cli-status", "cmd/ota/main.go", `"status": fmt.Sprintf("%02X", r.Status)`, `"status": fmt.Sprintf("%02X", r.Status+1)`, "TestCommandAndReceipt"},
 	} {

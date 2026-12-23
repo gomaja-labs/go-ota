@@ -34,15 +34,28 @@ func TestCountBoundaries(t *testing.T) {
 }
 
 func TestCompactCaseFour(t *testing.T) {
+	// 3GPP TS 31.116 V19.0.0 §§5.1–2 and TS 102 226 V19.0.0 §5.1.1.
+	for _, tc := range []struct {
+		name string
+		a    apdu.Command
+		wire string
+	}{
+		{"SIM", apdu.Command{CLA: 0xa0, INS: 0xa4, Data: []byte{0x6f, 0x31}, Le: 15}, "a0a40000026f31a0c000000f"},
+		{"USIM", apdu.Command{INS: 0xa4, P2: 4, Data: []byte{0x6f, 0x31}, Le: 256}, "00a40004026f3100c0000000"},
+		{"RAM", apdu.Command{CLA: 0x80, INS: 0xf2, P1: 0x40, P2: 2, Data: []byte{0x4f, 0}, Le: 256}, "80f24002024f0000c0000000"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, err := New(Compact).APDU(tc.a).Build()
+			if err != nil || len(s.Commands) != 2 || s.Commands[1].APDU.INS != apdu.INSGetResponse {
+				t.Fatal(s, err)
+			}
+			raw, err := s.MarshalBinary()
+			if err != nil || !bytes.Equal(raw, hexBytes(tc.wire)) {
+				t.Fatalf("%x %v", raw, err)
+			}
+		})
+	}
 	a := apdu.Command{INS: 0xa4, P2: 4, Data: []byte{0x6f, 0x31}, Le: 256}
-	s, err := New(Compact).APDU(a).Build()
-	if err != nil || len(s.Commands) != 2 || s.Commands[1].APDU.INS != apdu.INSGetResponse {
-		t.Fatal(s, err)
-	}
-	raw, err := s.MarshalBinary()
-	if err != nil || !bytes.Equal(raw, hexBytes("00a40004026f3100c0000000")) {
-		t.Fatalf("%x %v", raw, err)
-	}
 	if _, err := New(Compact).APDU(a).APDU(read).Build(); !errors.Is(err, ErrScript) {
 		t.Fatal(err)
 	}

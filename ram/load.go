@@ -7,6 +7,7 @@ import (
 	"github.com/gomaja-labs/go-gp-card/cmd"
 	"github.com/gomaja-labs/go-gp-card/registry"
 	"github.com/gomaja-labs/go-gp-card/uicccfg"
+	"github.com/gomaja-labs/go-ota/internal/tlv"
 	"github.com/gomaja-labs/go-ota/script"
 	"github.com/gomaja-labs/go-uicc/aid"
 	"github.com/gomaja-labs/go-uicc/apdu"
@@ -103,7 +104,7 @@ func blockLimit(f script.Format, budget int, load bool) int {
 }
 
 func makeScript(f script.Format, chain byte, commands []apdu.Command) script.Script {
-	s := script.Script{Format: f}
+	s := script.Script{Format: f, Commands: make([]script.Command, 0, len(commands)+1)}
 	if chain != 0 {
 		s.Commands = append(s.Commands, script.Command{Tag: script.Chaining, Value: []byte{chain}})
 	}
@@ -134,38 +135,82 @@ func pack(f script.Format, commands []apdu.Command, budget int) ([]script.Script
 		}
 		return scripts, nil
 	}
-	s := makeScript(f, 0, commands)
-	b, err := s.MarshalBinary()
-	if err != nil {
-		return nil, err
-	}
-	if len(b) <= budget {
-		return []script.Script{s}, nil
-	}
-	var scripts []script.Script
-	for len(commands) > 0 {
-		n := 0
-		for n < len(commands) {
-			b, err := makeScript(f, script.More, commands[:n+1]).MarshalBinary()
-			if err != nil {
-				return nil, err
-			}
-			if len(b) > budget {
-				break
-			}
-			n++
+	// TS 102 226 V19.0.0 §§5.2.1, 5.2.1.4. Try the entire body
+	// before reserving the three octets of a chaining object.
+	sizes := make([]int, len(commands))
+	total := 0
+	for i, a := range commands {
+		n, err := commandSize(a)
+		if err != nil {
+			return nil, err
 		}
-		if n == 0 {
+		sizes[i] = n
+		total += n
+	}
+	chained := expandedSize(f, total) > budget
+	var scripts []script.Script
+	for start := 0; start < len(commands); {
+		end := len(commands)
+		var chain byte
+		if chained {
+			body := 3
+			end = start
+			for end < len(commands) && expandedSize(f, body+sizes[end]) <= budget {
+				body += sizes[end]
+				end++
+			}
+			if end == start {
+				return nil, ErrBudget
+			}
+			chain = script.More
+			if start == 0 {
+				chain = script.First
+			} else if end == len(commands) {
+				chain = script.Last
+			}
+		}
+		s := makeScript(f, chain, commands[start:end])
+		wire, err := s.MarshalBinary()
+		if err != nil {
+			return nil, err
+		}
+		if len(wire) > budget {
 			return nil, ErrBudget
 		}
-		chain := script.More
-		if len(scripts) == 0 {
-			chain = script.First
-		} else if n == len(commands) {
-			chain = script.Last
-		}
-		scripts = append(scripts, makeScript(f, chain, commands[:n]))
-		commands = commands[n:]
+		scripts = append(scripts, s)
+		start = end
 	}
 	return scripts, nil
+}
+
+// Use the codec's minimal length encoding (ETSI TS 101 220 V19.1.0 §7.1.2)
+// for both the C-APDU object and the enclosing definite script.
+func objectSize(n int) int {
+	var length [4]byte
+	return 1 + len(tlv.AppendLength(length[:0], n)) + n
+}
+
+func expandedSize(f script.Format, body int) int {
+	if f == script.Indefinite {
+		return body + 4 // AE 80 ... 00 00
+	}
+	return objectSize(body)
+}
+
+// Case includes automatic promotion to extended Lc and Le.
+func commandSize(a apdu.Command) (int, error) {
+	switch a.Case() {
+	case apdu.Case1:
+		return objectSize(4), nil
+	case apdu.Case2S, apdu.Case3S:
+		return objectSize(5 + len(a.Data)), nil
+	case apdu.Case4S:
+		return objectSize(6 + len(a.Data)), nil
+	case apdu.Case2E, apdu.Case3E:
+		return objectSize(7 + len(a.Data)), nil
+	case apdu.Case4E:
+		return objectSize(9 + len(a.Data)), nil
+	default:
+		return 0, apdu.ErrLength
+	}
 }

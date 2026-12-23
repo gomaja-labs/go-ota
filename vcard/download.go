@@ -6,6 +6,7 @@ import (
 	"github.com/gomaja-labs/go-ota/push"
 	"github.com/gomaja-labs/go-ota/scp80"
 	"github.com/gomaja-labs/go-ota/scp81"
+	"github.com/gomaja-labs/go-ota/script"
 	"github.com/gomaja-labs/go-ota/smspp"
 	"github.com/gomaja-labs/go-uicc/aid"
 	"github.com/gomaja-labs/go-uicc/apdu"
@@ -39,6 +40,16 @@ func (c *Card) Requests() []Request {
 // returns at most 128 bytes of acknowledgement and queues any MO TPDUs
 // as SEND SHORT MESSAGE commands (TS 31.111 V19.4.0 §§6.6.9, 7.1.1).
 func (c *Card) Envelope(ctx context.Context, e cat.Envelope) (apdu.Response, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return terminalDomain{c}.Envelope(ctx, e)
+}
+
+// Transmit holds mu throughout the private terminal callback and the
+// subsequent update of the GET RESPONSE state.
+type terminalDomain struct{ *Card }
+
+func (c terminalDomain) Envelope(ctx context.Context, e cat.Envelope) (apdu.Response, error) {
 	sc, raw, ok := e.SMS()
 	if !ok {
 		return status(apdu.SWBadData), nil
@@ -47,10 +58,11 @@ func (c *Card) Envelope(ctx context.Context, e cat.Envelope) (apdu.Response, err
 	if err != nil {
 		return status(apdu.SWBadData), nil
 	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
 	if err := ctx.Err(); err != nil {
 		return apdu.Response{}, err
+	}
+	if c.continuation || c.submits > 0 {
+		return status(apdu.SWBusy), nil
 	}
 	b, complete, err := c.collector.Add(part)
 	if err != nil {
@@ -60,52 +72,100 @@ func (c *Card) Envelope(ctx context.Context, e cat.Envelope) (apdu.Response, err
 	if !complete {
 		return success(nil), nil
 	}
-	// TS 102 226 V19.0.0 §5.2.1.2. A proactive command following an
-	// Early Response must wait for every SEND SHORT MESSAGE carrying
-	// the receipt, including a DELIVER-REPORT overflow (§7 of TS 31.115).
-	var deferred []cat.Proactive
-	d, err := c.download(ctx, b, part.OA.Number(), func(p cat.Proactive) error {
-		deferred = append(deferred, p)
-		return nil
-	})
+	// TS 102 226 V19.0.0 §5.2.1.2. Hand the report and every MO
+	// segment to the terminal before resuming the script.
+	d, err := c.download(ctx, b, part.OA.Number())
 	if err != nil {
 		return apdu.Response{}, err
 	}
-	for i, m := range d.Submit {
-		wire, err := m.MarshalBinary()
-		if err != nil {
-			return apdu.Response{}, err
-		}
-		p, err := cat.SendSM(byte(i+1), 0, sc, wire)
-		if err != nil {
-			return apdu.Response{}, err
-		}
-		if err = c.queue(p); err != nil {
-			return apdu.Response{}, err
-		}
-	}
-	for _, p := range deferred {
-		if err := c.queue(p); err != nil {
-			return apdu.Response{}, err
-		}
+	if err := c.queueSubmits(sc, d.Submit); err != nil {
+		c.discardSMS()
+		return apdu.Response{}, err
 	}
 	if len(d.Report) == 0 {
 		return success(nil), nil
 	}
-	return success(append([]byte{2, smspp.ResponseIE, 0}, d.Report...)), nil
+	report := success(append([]byte{2, smspp.ResponseIE, 0}, d.Report...))
+	if !c.busy {
+		report.SW = c.afterSMS.indication()
+	}
+	return report, nil
+}
+
+func (c *Card) queueSubmits(sc []byte, parts []smspp.TPDU) error {
+	for i, m := range parts {
+		wire, err := m.MarshalBinary()
+		if err != nil {
+			return err
+		}
+		// ETSI TS 102 223 V19.0.0 §6.5.1. FETCH is serialized with
+		// TERMINAL RESPONSE, so number 01 is free again at part 255.
+		p, err := cat.SendSM(byte(i%254+1), 0, sc, wire)
+		if err != nil {
+			return err
+		}
+		if err := c.queue(p); err != nil {
+			return err
+		}
+		c.submits++
+	}
+	return nil
+}
+
+func (c *Card) discardSMS() {
+	if r := c.afterSMS.route; r != nil {
+		c.end(r)
+		c.afterSMS = scriptTail{}
+	}
+}
+
+// Advertise the size of a following proactive command (TS 102 221
+// V18.4.0 §7.4.2.1) without queuing it until FETCH. Never look past
+// an APDU, whose status may stop execution or trigger an error action.
+func (tail *scriptTail) indication() apdu.StatusWord {
+	for _, a := range tail.rest.Commands {
+		if a.Tag == script.CAPDU {
+			break
+		}
+		if a.Tag == script.ImmediateAction {
+			var size int
+			err := tail.route.sd.action(a, func(p cat.Proactive) error {
+				b, err := p.MarshalBinary()
+				size = len(b)
+				return err
+			})
+			if err == nil && size > 0 {
+				return 0x9100 | apdu.StatusWord(byte(size))
+			}
+		}
+	}
+	return apdu.SWSuccess
 }
 
 // Download processes a reassembled SMS-PP command packet starting at CPL.
 // It returns MO TPDUs directly, without queuing a duplicate SEND SHORT
 // MESSAGE. Use Transmit for the full ENVELOPE and CAT flow.
+// After an Early Response, deliver the receipt and call Resume to run
+// the remaining commands. The next command also resumes them automatically.
 func (c *Card) Download(ctx context.Context, packet []byte, originator string) (Delivery, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return c.download(ctx, packet, originator, c.queue)
+	return c.download(ctx, packet, originator)
 }
 
-func (c *Card) download(ctx context.Context, b []byte, originator string, afterEarly enqueueAction) (Delivery, error) {
+// Resume runs any remaining SMS commands after an Early Response, once.
+// It never emits a second receipt. Reset discards a suspended script.
+func (c *Card) Resume(ctx context.Context) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.resume(ctx, &c.afterSMS)
+}
+
+func (c *Card) download(ctx context.Context, b []byte, originator string) (Delivery, error) {
 	if err := ctx.Err(); err != nil {
+		return Delivery{}, err
+	}
+	if err := c.resume(ctx, &c.afterSMS); err != nil {
 		return Delivery{}, err
 	}
 	f, err := scp80.Inspect(b, false, scp80.SMSPP)
@@ -133,6 +193,9 @@ func (c *Card) download(ctx context.Context, b []byte, originator string, afterE
 		return Delivery{}, nil
 	}
 	defer clear(cmd.Data)
+	if r.reserved {
+		return Delivery{}, scp81.ErrSession
+	}
 	h := cmd.Header
 	code := scp80.OK
 	var data []byte
@@ -156,14 +219,14 @@ func (c *Card) download(ctx context.Context, b []byte, originator string, afterE
 				c.triggers = append(c.triggers, Request{r.sd.id, trigger})
 			}
 		} else {
-			data, err = c.execute(ctx, r, v, cmd.Data, afterEarly)
+			data, err = c.execute(ctx, r, v, cmd.Data, &c.afterSMS)
 			if err != nil {
 				return Delivery{}, err
 			}
 		}
 	}
 	if h.SPI.PoR() == scp80.NoPoR || h.SPI.PoR() == scp80.OnError && code == scp80.OK {
-		return Delivery{}, nil
+		return Delivery{}, c.resume(ctx, &c.afterSMS)
 	}
 	if code == scp80.CounterLow || code == scp80.CounterHigh || code == scp80.CounterBlocked {
 		switch r.sd.replay {
@@ -173,7 +236,11 @@ func (c *Card) download(ctx context.Context, b []byte, originator string, afterE
 			code = scp80.SecurityError
 		}
 	}
-	return r.sd.receipt(h, transport, code, data, originator)
+	delivery, err := r.sd.receipt(h, transport, code, data, originator)
+	if err != nil {
+		c.discardSMS()
+	}
+	return delivery, err
 }
 
 // TS 31.115 V19.0.0 §§4.1, 4.4–5 and §7. Status 0B has its own

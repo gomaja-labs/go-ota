@@ -34,8 +34,13 @@ func compact(commands []Command) ([]byte, error) {
 		b = append(b, a.CLA, a.INS, a.P1, a.P2, p3)
 		b = append(b, a.Data...)
 		if a.Le > 0 && !read {
-			// A case 4 response requires an explicit GET RESPONSE in T=0.
-			b = append(b, 0, 0xc0, 0, 0, byte(a.Le))
+			// 3GPP TS 31.116 V19.0.0 §5.1 requires A0 for SIM. Other
+			// profiles use 00 (ETSI TS 102 226 V19.0.0 §5.1.1).
+			var cla byte
+			if a.CLA == 0xa0 {
+				cla = 0xa0
+			}
+			b = append(b, cla, apdu.INSGetResponse, 0, 0, byte(a.Le))
 			count++
 		}
 	}
