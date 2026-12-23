@@ -2,11 +2,13 @@ package rfm
 
 import (
 	"bytes"
+	"errors"
 	"testing"
 
 	"github.com/gomaja-labs/go-ota/script"
 	"github.com/gomaja-labs/go-uicc/apdu"
 	"github.com/gomaja-labs/go-uicc/cat"
+	"github.com/gomaja-labs/go-uicc/ef"
 	"github.com/gomaja-labs/go-uicc/ef/usim"
 	"github.com/gomaja-labs/go-uicc/fcp"
 	"github.com/gomaja-labs/go-uicc/fs"
@@ -53,9 +55,17 @@ func TestSafe(t *testing.T) {
 	}
 }
 
+func TestUpdateEFRejectsPaddedUSTWithoutService33(t *testing.T) {
+	// TS 31.102 V19.6.0 §4.2.8 requires bit 1 of byte 5 even when padding supplies that byte.
+	f := Transparent(fs.Path{fs.ADF, fs.EFUST}, 258)
+	if _, err := UpdateEF(f, usim.UST{Services: []byte{7}}); !errors.Is(err, ef.ErrInvalid) {
+		t.Fatalf("padded UST without service 33 returned %v", err)
+	}
+}
+
 func TestSizingAndAudit(t *testing.T) {
 	f := Transparent(fs.Path{fs.ADF, fs.EFUST}, 258)
-	s, err := UpdateEF(f, usim.UST{Services: []byte{7}})
+	s, err := UpdateEF(f, usim.UST{Services: []byte{7, 0, 0, 0, 1}})
 	if err != nil {
 		t.Fatal(err)
 	}
