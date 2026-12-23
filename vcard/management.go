@@ -14,16 +14,16 @@ import (
 // management implements the TS 102 226 V19.0.0 §8.2 command subset emitted
 // by ram. Expanded scripts carry data inline. Compact scripts use the T=0
 // GET RESPONSE procedure of §5.1.1.
-func (c *Card) management(r *route, a apdu.Command, f script.Format) apdu.Response {
+func (c *Card) management(r *route, a apdu.Command, f script.Format, budget int) apdu.Response {
 	st := r.chain
 	pending := st.pending
-	st.pending = nil
+	st.pending = apdu.Response{}
 	var out apdu.Response
 	if f == script.Compact && a.CLA == 0 && a.INS == apdu.INSGetResponse {
-		if a.P1 != 0 || a.P2 != 0 || len(pending) == 0 {
+		if a.P1 != 0 || a.P2 != 0 || len(pending.Data) == 0 {
 			return status(apdu.SWConditions)
 		}
-		out = success(pending)
+		out = pending
 	} else {
 		if a.CLA != 0x80 {
 			return status(apdu.SWClass)
@@ -44,7 +44,7 @@ func (c *Card) management(r *route, a apdu.Command, f script.Format) apdu.Respon
 		case 0xf0:
 			out = r.sd.setStatus(a)
 		case 0xf2:
-			out = r.getStatus(a)
+			out = r.getStatus(a, budget)
 		case 0xe2:
 			out = r.storeData(a)
 		case 0xca:
@@ -57,7 +57,7 @@ func (c *Card) management(r *route, a apdu.Command, f script.Format) apdu.Respon
 	}
 	if a.Le == 0 && len(out.Data) != 0 {
 		if f == script.Compact {
-			st.pending = out.Data
+			st.pending = out
 			return status(0x6100 | apdu.StatusWord(byte(min(256, len(out.Data)))))
 		}
 		out.Data = nil
@@ -96,7 +96,7 @@ func (d *domain) remove(a apdu.Command) apdu.Response {
 	return success([]byte{0})
 }
 
-// GPCS v2.4 §11.10.2. The lock flag preserves the underlying state.
+// GPCS §11.10.2.2. For another application only P2 bit 8 controls the transition.
 func (d *domain) setStatus(a apdu.Command) apdu.Response {
 	scope, state, id := cmd.Scope(a.P1), registry.State(a.P2), aid.AID(a.Data)
 	if _, err := cmd.SetStatus(scope, state, id); err != nil {
@@ -112,22 +112,16 @@ func (d *domain) setStatus(a apdu.Command) apdu.Response {
 		return status(apdu.SWNotFound)
 	}
 	if scope == cmd.Issuer {
-		if e.State == registry.Terminated || state != registry.CardLocked && state != registry.Secured && state != registry.Terminated {
+		if state == e.State || e.State == registry.Terminated ||
+			state != registry.CardLocked && state != registry.Secured && state != registry.Terminated {
 			return status(apdu.SWConditions)
 		}
 		e.State = state
 	} else {
-		switch state {
-		case 0:
-			e.State &^= registry.Locked
-		case registry.Locked:
-			e.State |= registry.Locked
-		default:
-			if e.State&registry.Locked != 0 || state < e.State {
-				return status(apdu.SWConditions)
-			}
-			e.State = state
+		if (state^e.State)&registry.Locked == 0 {
+			return status(apdu.SWConditions)
 		}
+		e.State ^= registry.Locked
 	}
 	d.entries[id] = e
 	return success(nil)

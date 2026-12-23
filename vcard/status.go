@@ -35,9 +35,8 @@ func (c *Card) Registry(id aid.AID) []registry.Entry {
 	return entries
 }
 
-// GET STATUS returns E3 templates with SCP registry and empty menu data
-// for applications and domains (TS 102 226 V19.0.0 §8.2.1.6, GPCS v2.4 §11.4).
-func (r *route) getStatus(a apdu.Command) apdu.Response {
+// GET STATUS returns E3 registry templates (GPCS v2.4 §11.4).
+func (r *route) getStatus(a apdu.Command, budget int) apdu.Response {
 	if a.P1 == 0 || a.P1&15 != 0 || a.P2 != 2 && a.P2 != 3 {
 		return status(apdu.SWBadParameters)
 	}
@@ -57,9 +56,14 @@ func (r *route) getStatus(a apdu.Command) apdu.Response {
 			}
 			criteria = criteria[:len(criteria)-1]
 		}
+		prefix := string(fields[0].Value)
+		if scope == cmd.Issuer {
+			// GPCS §11.4.2.1. P1=80 ignores search criteria and retains the tag list.
+			prefix, criteria = "", nil
+		}
 		for _, k := range slices.Sorted(maps.Keys(r.sd.entries)) {
 			e := r.sd.entries[k]
-			if !strings.HasPrefix(string(k), string(fields[0].Value)) {
+			if !strings.HasPrefix(string(k), prefix) {
 				continue
 			}
 			switch {
@@ -88,10 +92,13 @@ func (r *route) getStatus(a apdu.Command) apdu.Response {
 	if len(r.cursor.entries) == 0 {
 		return status(apdu.SWNotFound)
 	}
+	budget = min(budget, apdu.MaxLe)
 	var out []byte
 	for len(r.cursor.entries) != 0 {
 		x := r.cursor.entries[0]
-		if len(out)+len(x) > apdu.MaxLe {
+		// Always consume the first entry. The script truncates it with 62F1
+		// if necessary, avoiding an empty 6310 page (GPCS §11.4.3.2).
+		if len(out) != 0 && len(out)+len(x) > budget {
 			return apdu.Response{SW: 0x6310, Data: out}
 		}
 		out = append(out, x...)
@@ -126,13 +133,17 @@ func tags(data []byte) map[bertlv.Tag]bool {
 
 func template(e registry.Entry, scope cmd.Scope, criteria []bertlv.TLV, projection map[bertlv.Tag]bool) ([]byte, error) {
 	fields := []bertlv.TLV{{Tag: 0x4f, Value: e.AID.Bytes()}, {Tag: 0x9f70, Value: []byte{byte(e.State)}}}
+	// TS 102 226 V19.0.0 §§8.2.1.6.0–1 require EA even for load files.
+	scp := bertlv.TLV{Tag: 0xea}
 	if e.HasPrivileges {
 		priv, err := e.Privileges.MarshalBinary()
 		if err != nil {
 			return nil, err
 		}
-		fields = append(fields, bertlv.TLV{Tag: 0xc5, Value: priv}, bertlv.TLV{Tag: 0xea, Children: []bertlv.TLV{{Tag: 0x80}}})
+		fields = append(fields, bertlv.TLV{Tag: 0xc5, Value: priv})
+		scp.Children = []bertlv.TLV{{Tag: 0x80}}
 	}
+	fields = append(fields, scp)
 	if e.SecurityDomain != "" {
 		fields = append(fields, bertlv.TLV{Tag: 0xcc, Value: e.SecurityDomain.Bytes()})
 	}

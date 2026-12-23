@@ -60,7 +60,7 @@ func TestLoadInstallAndDelete(t *testing.T) {
 			query := func(q cmd.StatusQuery) []registry.Entry {
 				t.Helper()
 				a := accepted(t, run(must(t)(ram.GetStatus(q))))
-				entries, more, err := q.Parse(a)
+				entries, more, err := q.ParseUICC(a)
 				if err != nil || more {
 					t.Fatal(entries, more, err)
 				}
@@ -68,12 +68,23 @@ func TestLoadInstallAndDelete(t *testing.T) {
 			}
 			apps := cmd.StatusQuery{Scope: cmd.Applications}
 			got := query(apps)
-			if len(got) != 1 || got[0].AID != testkit.Instance || got[0].LoadFile != testkit.Package || got[0].State != registry.Selectable || !got[0].HasMenu {
+			if len(got) != 1 || got[0].AID != testkit.Instance || got[0].LoadFile != testkit.Package || got[0].State != registry.Selectable {
 				t.Fatal(got)
 			}
 			modules := query(cmd.StatusQuery{Scope: cmd.Modules, Search: testkit.Package.Bytes()})
 			if len(modules) != 1 || !slices.Equal(modules[0].Modules, []aid.AID{testkit.Module}) {
 				t.Fatal(modules)
+			}
+			// TS 102 226 §8.2.1.6.0 requires EA on both entries and menu data only on the application.
+			mixed := query(cmd.StatusQuery{Scope: cmd.Applications | cmd.LoadFiles})
+			if len(mixed) != 2 || mixed[0].AID != testkit.Package || mixed[1].AID != testkit.Instance {
+				t.Fatal(mixed)
+			}
+			if file := mixed[0]; file.HasPrivileges || !file.HasUICC || file.HasMenu {
+				t.Errorf("load file registry data = %+v", file)
+			}
+			if app := mixed[1]; !app.HasPrivileges || !app.HasUICC || !app.HasMenu {
+				t.Errorf("application registry data = %+v", app)
 			}
 			if got := query(cmd.StatusQuery{Scope: cmd.Issuer, Tags: []bertlv.Tag{0x9f70}}); len(got) != 1 || got[0].AID != "" || got[0].State != registry.Secured {
 				t.Fatal(got)
@@ -99,6 +110,67 @@ func TestLoadInstallAndDelete(t *testing.T) {
 				t.Error("deleted application still registered")
 			}
 		})
+	}
+}
+
+func TestIssuerStatusIgnoresSearch(t *testing.T) {
+	d := profile(t)
+	c := virtual(t, d)
+	k := secret(t, d.Keys[0])
+	q := cmd.StatusQuery{
+		Scope: cmd.Issuer, Search: []byte{0xff},
+		Criteria: []bertlv.TLV{{Tag: 0x9f70, Value: []byte{byte(registry.CardLocked)}}},
+		Tags:     []bertlv.Tag{0x9f70},
+	}
+	a := accepted(t, exchange(t, c, header(appTAR, 1, 1), k, must(t)(ram.GetStatus(q))))
+	if !bytes.Equal(a.Data, []byte{0xe3, 4, 0x9f, 0x70, 1, byte(registry.Secured)}) {
+		t.Fatalf("issuer projection = %x", a.Data)
+	}
+	q.Scope |= cmd.Applications
+	if sw := last(t, exchange(t, c, header(appTAR, 2, 1), k, must(t)(ram.GetStatus(q)))).SW; sw != apdu.SWNotFound {
+		t.Fatalf("combined scope ignored search, got %v", sw)
+	}
+}
+
+func TestSetStatusTransitions(t *testing.T) {
+	d := profile(t)
+	c := virtual(t, d)
+	k := secret(t, d.Keys[0])
+	h := header(appTAR, 0, 1)
+	run := func(s script.Script) script.Response { h.CNTR++; return exchange(t, c, h, k, s) }
+	scripts, err := ram.LoadAndInstall(testkit.CAP(t), ram.InstallParams{Instance: testkit.Instance, Domain: d.AID}, 1024)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, s := range scripts {
+		accepted(t, run(s))
+	}
+	for _, tc := range []struct {
+		scope   cmd.Scope
+		request registry.State
+		sw      apdu.StatusWord
+		want    registry.State
+	}{
+		{cmd.Issuer, registry.Secured, apdu.SWConditions, registry.Secured},
+		{cmd.Issuer, registry.CardLocked, apdu.SWSuccess, registry.CardLocked},
+		{cmd.Issuer, registry.CardLocked, apdu.SWConditions, registry.CardLocked},
+		{cmd.Issuer, registry.Secured, apdu.SWSuccess, registry.Secured},
+		{cmd.Applications, 0, apdu.SWConditions, registry.Selectable},
+		{cmd.Applications, 0x17, apdu.SWConditions, registry.Selectable},
+		{cmd.Applications, 0x97, apdu.SWSuccess, registry.Locked | registry.Selectable},
+		{cmd.Applications, registry.Locked, apdu.SWConditions, registry.Locked | registry.Selectable},
+		{cmd.Applications, registry.Installed, apdu.SWSuccess, registry.Selectable},
+	} {
+		var id aid.AID
+		if tc.scope == cmd.Applications {
+			id = testkit.Instance
+		}
+		sw := last(t, run(must(t)(ram.SetStatus(tc.scope, tc.request, id)))).SW
+		q := cmd.StatusQuery{Scope: tc.scope}
+		entries, more, err := q.ParseUICC(accepted(t, run(must(t)(ram.GetStatus(q)))))
+		if sw != tc.sw || err != nil || more || len(entries) != 1 || entries[0].State != tc.want {
+			t.Errorf("SET STATUS %02x %02x returned %v, entries %+v, more %t, err %v, want %v state %02x", tc.scope, tc.request, sw, entries, more, err, tc.sw, tc.want)
+		}
 	}
 }
 

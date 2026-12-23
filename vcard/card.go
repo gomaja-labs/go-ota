@@ -347,7 +347,9 @@ func (c *Card) Transmit(ctx context.Context, a apdu.Command) (apdu.Response, err
 		if err != nil {
 			return r, err
 		}
-		c.continuation = r.SW.MoreData() || get && r.SW.SW1() == 0x6c
+		// The 62Fx warnings in TS 102 221 V18.4.0 table 10.9 do not reserve a receipt.
+		sw1 := r.SW.SW1()
+		c.continuation = sw1 == 0x61 || sw1 == 0x9e || sw1 == 0x9f || get && sw1 == 0x6c
 		if a.INS == apdu.INSFetch && r.SW.Success() && c.submits > 0 {
 			if p, err := cat.ParseProactive(r.Data); err == nil && p.Details.Type == cat.CmdSendSM {
 				c.submits--

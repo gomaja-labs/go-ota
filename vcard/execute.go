@@ -23,7 +23,7 @@ type chain struct {
 	loading    *loadState
 	store      []byte
 	storeBlock int
-	pending    []byte
+	pending    apdu.Response
 }
 
 func (c *Card) end(r *route) {
@@ -122,7 +122,7 @@ func (c *Card) execute(ctx context.Context, r *route, kvn byte, b []byte, tail *
 		// carry a T=0 GET RESPONSE or a different KVN's transaction
 		// into a new message (TS 102 226 V19.0.0 §§8.2.1.0, 8.2.1.4).
 		if s.Format == script.Compact && r.chain != nil && r.chain.compact && r.chain.kvn == kvn {
-			r.chain.pending = nil
+			r.chain.pending = apdu.Response{}
 			break
 		}
 		c.end(r)
@@ -174,6 +174,7 @@ func (c *Card) run(ctx context.Context, r *route, s script.Script, bad *script.F
 	ok := true
 	// Reserve framing, security header and final block padding. The maximum
 	// SMS submission is 255 segments with a 16-bit concatenation reference.
+	const responseOverhead = 7 // R-APDU tag, up to four length octets and SW1/SW2.
 	limit := tlv.Max - 32
 	if r.chain.kvn != 0 {
 		limit = 255*133 - 2 - 64
@@ -225,10 +226,11 @@ func (c *Card) run(ctx context.Context, r *route, s script.Script, bad *script.F
 		case script.CAPDU:
 			var reply apdu.Response
 			var err error
+			budget := limit - responseOverhead
 			if r.kind == scp81.RFM {
 				reply, err = c.file(ctx, r, a.APDU, s.Format)
 			} else {
-				reply = c.management(r, a.APDU, s.Format)
+				reply = c.management(r, a.APDU, s.Format, budget)
 			}
 			if err != nil {
 				return nil, false, err
@@ -236,13 +238,13 @@ func (c *Card) run(ctx context.Context, r *route, s script.Script, bad *script.F
 			if !resuming {
 				// TS 102 226 V19.0.0 §§5.1.1, 5.2.1.1. Stop before a further
 				// R-APDU would overflow the response. A partial reply carries 62F1.
-				if len(reply.Data) > limit-7 {
-					reply.Data = reply.Data[:limit-7]
+				if len(reply.Data) > budget {
+					reply.Data = reply.Data[:budget]
 					reply.SW = 0x62f1
 				}
 				responses = append(responses, reply)
 				if s.Format == script.Indefinite || a.APDU.Le != 0 {
-					limit -= len(reply.Data) + 7
+					limit -= len(reply.Data) + responseOverhead
 				}
 			}
 			sw := reply.SW
@@ -255,7 +257,7 @@ func (c *Card) run(ctx context.Context, r *route, s script.Script, bad *script.F
 				}
 			}
 		}
-		if !ok || limit < 7 {
+		if !ok || limit < responseOverhead {
 			break
 		}
 	}
@@ -263,7 +265,7 @@ func (c *Card) run(ctx context.Context, r *route, s script.Script, bad *script.F
 		// No second response, even for a malformed suffix.
 		return nil, ok && bad == nil, nil
 	}
-	if bad != nil && ok && count == len(s.Commands) && limit >= 7 {
+	if bad != nil && ok && count == len(s.Commands) && limit >= responseOverhead {
 		// In table 5.10 the bad-format object occupies the final slot.
 		// Only case 2 and 4 responses precede it in a definite reply.
 		out := script.Response{Format: s.Format, Failure: &script.Failure{Tag: script.BadFormat, Code: bad.Code}}
