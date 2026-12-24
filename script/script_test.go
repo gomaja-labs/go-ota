@@ -134,3 +134,56 @@ func BenchmarkParsePrefix(b *testing.B) {
 		}
 	}
 }
+
+// TS 102 226 §§5.1.1, 5.2.1, 7.1 table 7.1. These fixtures check the
+// transport of APDUs independently of the card's supported instructions.
+func TestRFMCommandFraming(t *testing.T) {
+	for _, raw := range []string{
+		// TS 102 221 §§10.1.2, 11.1.7–15.
+		"00a2010402aabb00",                           // SEARCH RECORD
+		"803200000300000106",                         // INCREASE
+		"002000010831323334ffffffff",                 // VERIFY PIN
+		"002400011031323334ffffffff35363738ffffffff", // CHANGE PIN
+		"002600010831323334ffffffff",                 // DISABLE PIN
+		"002800010831323334ffffffff",                 // ENABLE PIN
+		"002c000110313233343536373835363738ffffffff", // UNBLOCK PIN
+		"00040000026f01",                             // DEACTIVATE FILE
+		"00440000026f01",                             // ACTIVATE FILE
+		// TS 102 222 §§6.3, 6.4, 6.10, tables 4, 8, 17.
+		"00e000001662148202412183026f018a01058b036f060180020010", // CREATE FILE
+		"00e40000026f01",                 // DELETE FILE
+		"80d400000a620883026f0180020020", // RESIZE FILE
+	} {
+		wire := hexBytes(raw)
+		a, err := apdu.ParseCommand(wire)
+		if err != nil {
+			t.Fatal(raw, err)
+		}
+		for _, f := range []Format{Compact, Definite, Indefinite} {
+			want := wire
+			switch f {
+			case Compact:
+				if a.Le > 0 {
+					want = append(bytes.Clone(wire[:len(wire)-1]), 0, 0xc0, 0, 0, byte(a.Le))
+				}
+			case Definite:
+				want = append([]byte{0xaa, byte(len(wire) + 2), 0x22, byte(len(wire))}, wire...)
+			case Indefinite:
+				want = append([]byte{0xae, 0x80, 0x22, byte(len(wire))}, wire...)
+				want = append(want, 0, 0)
+			}
+			got, err := New(f).APDU(a).Bytes()
+			if err != nil || !bytes.Equal(got, want) {
+				t.Fatalf("format %d, APDU %s: %x, want %x, %v", f, raw, got, want, err)
+			}
+			s, err := Parse(want)
+			if err != nil {
+				t.Fatal(raw, err)
+			}
+			again, err := s.MarshalBinary()
+			if err != nil || !bytes.Equal(again, want) {
+				t.Fatal(raw, f, err)
+			}
+		}
+	}
+}

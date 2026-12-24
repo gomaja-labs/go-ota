@@ -75,7 +75,10 @@ The receiver checks for uncompressed 8-bit class 2 data, including
 numbers (§§9.2.3.24.1 and 9.2.3.24.8). Within one assembly, a byte-identical
 TPDU occupies its original slot once. A conflicting duplicate fails.
 The first segment carries the security IE with length zero, `70` for a
-command and `71` for a response. Reassembly accepts the missing TP-UDHI
+command and `71` for a response. Either IE may come first (TS 31.115
+§§4.3, 4.5). Match the address carried on the wire, TP-OA in DELIVER
+and TP-DA in SUBMIT (TS 23.040 §§9.2.2.1–2).
+Reassembly accepts the missing TP-UDHI
 case on the UICC response path under TS 31.115 §4.1 and TS 31.116 §4.2.1.
 
 | Reference | Unsegmented | First part | Each remaining part |
@@ -142,6 +145,9 @@ separates the three response projections.
   by default and an indefinite one for SGP.02. In SGP.02 mode,
   `Profile.ReportUnknownTemplate` allows the receiver to handle the
   unknown tag this way. Recognized templates still undergo validation.
+  For expanded scripts over SMS, table 5.12 assigns `01` to an unknown
+  tag, `02` to a wrong length and `03` to a missing length. These are
+  application results inside the secured packet.
 - §7 limits remote selection to the targeted file tree. [RFM](../rfm)
   uses FCP geometry and the application-specific EF codec, with explicit
   record numbers for linear fixed files. Early Response (§5.2.1.2) includes
@@ -160,6 +166,12 @@ separates the three response projections.
   also applies to the parent and sibling search in
   [TS 102 221 V18.4.0](https://www.etsi.org/deliver/etsi_ts/102200_102299/102221/18.04.00_60/ts_102221v180400p.pdf)
   §§8.4.1 and 11.1.1.2. GET RESPONSE uses §12.1.1.
+  The RFM executor covers SELECT, binary and record reads and writes,
+  and compact GET RESPONSE. TS 102 226 table 7.1 also requires SEARCH
+  RECORD, INCREASE, ACTIVATE FILE, DEACTIVATE FILE, CREATE FILE, DELETE
+  FILE and RESIZE FILE. The [framing tests](../script/script_test.go)
+  cover those APDUs and the optional PIN commands. The simulator does
+  not execute them. SET DATA and RETRIEVE DATA depend on platform support.
 - §8.2.1 and the [GlobalPlatform Card Specification v2.4](https://globalplatform.org/specs-library/card-specification/)
   cover the [RAM compilers](../ram). LOAD blocks span a single `C4`
   object. The SHA-256 digest covers the load file data block inside it.
@@ -168,6 +180,10 @@ separates the three response projections.
   APDU. In compact format, the unfinished LOAD survives successive
   command sessions and is cleared by reset (§§8.2.1.0, 8.2.1.3.0 and
   8.2.1.4). STORE DATA uses DGI block order.
+- TS 102 226 §2 reference [4] names [GlobalPlatform Card Specification v2.3.1](https://globalplatform.org/wp-content/uploads/2018/05/GPC_CardSpecification_v2.3.1_PublicRelease_CC.pdf).
+  For GET STATUS, §11.4.2.3 table 11-35 requires an initial AID qualifier
+  and permits optional criteria followed by a tag list. The simulator
+  ignores unsupported criteria and filters before applying the tag list.
 - §§8.2.1.5.0–1 require the appropriate DEK for creation or replacement,
   a wrapping key at least as long as each new AES key, and the original
   transport keys for the receipt. Each KCV is checked before modifying
@@ -199,6 +215,10 @@ profile below. It provides no TLS 1.3 handshake or full v1.2 conformance.
 `X-Admin-Protocol` carries `globalplatform-remote-admin/1.0` (§3.4.1).
 A response without a next URI ends the session even if its script
 executes. A 204 with a next URI requests another empty POST.
+The handler may reject a POST with an `*HTTPError` carrying 400 or 403.
+The server returns the original error locally and sends only the HTTP
+status and framing headers. Other handler errors produce 500.
+See Amendment B v1.1.3 §3.4.2 and RFC 9110 §§15.5.1, 15.5.4 and 15.6.1.
 
 | Application | Server sends a command | Card posts a result |
 | --- | --- | --- |
@@ -225,7 +245,7 @@ fresh connection does not resume a TLS session.
 
 ## IETF publication and errata review
 
-Checked 2026-12-19. The RFC Editor metadata and the IETF Datatracker
+Checked 2026-12-24. The RFC Editor metadata and the IETF Datatracker
 document and filtered update/obsolescence relations agree for the RFCs
 below. Reviewed the [HTTP](https://datatracker.ietf.org/wg/httpbis/documents/),
 [TLS](https://datatracker.ietf.org/wg/tls/documents/) and
@@ -242,8 +262,9 @@ do not change the published profile.
   It rejects duplicate control fields, combined Transfer-Encoding and
   Content-Length, folded fields, unsupported codings and ambiguous bodies.
   The decoder treats all `1xx` responses as header-only (RFC 9110 §15.2).
-  It rejects entity framing on `1xx` and `204`. The agent skips
-  up to eight interim responses per POST. With `Expect: 100-continue`
+  It rejects entity framing on `1xx` and `204`. The agent rejects an
+  unsolicited `101` (RFC 9110 §§7.8, 15.2.2) and skips up to eight other
+  interim responses per POST. With `Expect: 100-continue`
   it sends the entity upon `100` or timeout (§10.1.1). The one-second
   default is configurable, and other interim responses never extend it.
   [RFC 9931](https://datatracker.ietf.org/doc/rfc9931/)

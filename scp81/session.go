@@ -21,7 +21,8 @@ type Principal struct {
 }
 
 // SessionHandler receives one verified POST at a time. Return a 200 with a
-// script, or a 204. Set NextURI only to request another POST.
+// script, or a 204. Set NextURI only to request another POST. Return an
+// *HTTPError with code 400 or 403 to reject the request and end the session.
 type SessionHandler func(context.Context, Principal, Message) (Message, error)
 
 type Server struct{ Profile Profile }
@@ -40,6 +41,7 @@ func (s Server) Serve(ctx context.Context, conn net.Conn, p Principal, h Session
 	}
 	return withContext(ctx, conn, func() error {
 		stream := exchange{Conn: conn, Decoder: Decoder{Profile: s.Profile}}
+		defer stream.erase()
 		var from, host string
 		var previous Message
 		for i := 0; i < s.Profile.rounds(); i++ {
@@ -76,6 +78,16 @@ func (s Server) Serve(ctx context.Context, conn net.Conn, p Principal, h Session
 			from, host = req.From, req.Host
 			reply, err := h(ctx, p, req)
 			if err != nil {
+				// Amendment B §3.4.2, RFC 9110 §§15.5.1, 15.5.4. Keep
+				// the handler's diagnostic local and send only the status.
+				if e, ok := errors.AsType[*HTTPError](err); ok && e != nil {
+					switch e.Code {
+					case 400:
+						return stream.reject("400 Bad Request", err)
+					case 403:
+						return stream.reject("403 Forbidden", err)
+					}
+				}
 				return stream.reject("500 Internal Server Error", err)
 			}
 			// RFC 9112 §9.6. Never solicit a further POST on a closing
@@ -91,7 +103,9 @@ func (s Server) Serve(ctx context.Context, conn net.Conn, p Principal, h Session
 			if err != nil {
 				return stream.reject("500 Internal Server Error", err)
 			}
-			if err := stream.write(wire); err != nil {
+			err = stream.write(wire)
+			clear(wire)
+			if err != nil {
 				return err
 			}
 			if reply.NextURI == "" {
@@ -151,6 +165,14 @@ type exchange struct {
 	net.Conn
 	Decoder
 	buf [8192]byte
+}
+
+// Only scratch storage belongs to the stream. Complete bodies have
+// already passed to the handler or executor.
+func (x *exchange) erase() {
+	clear(x.buf[:])
+	clear(x.Decoder.buf)
+	clear(x.state.m.Body)
 }
 
 func (x *exchange) reject(status string, reason error) error {

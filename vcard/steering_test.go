@@ -96,3 +96,60 @@ func TestSteeringAndAudit(t *testing.T) {
 		}
 	}
 }
+
+// TS 31.102 V20.1.0 §§4.2.2, 4.2.5, 4.2.12, 4.2.16, 4.2.53.
+// Compare with independently specified EF octets, including padding.
+func TestSubscriberFiles(t *testing.T) {
+	network := usim.PLMN{MCC: "001", MNC: "01"}
+	pref := []usim.PLMNwAcT{{PLMN: network, AcT: usim.UTRAN}}
+	selector := append([]byte{0x00, 0xf1, 0x10, 0x80, 0}, bytes.Repeat([]byte{0xff}, 35)...)
+	fixtures := []struct {
+		value ef.File
+		wire  []byte
+	}{
+		{usim.IMSI{Digits: "001010123456789"}, []byte{8, 9, 0x10, 0x10, 0x10, 0x32, 0x54, 0x76, 0x98}},
+		{usim.SPN{DisplayCondition: 1, Name: ef.Alpha{Text: "Test"}}, append([]byte{1, 'T', 'e', 's', 't'}, bytes.Repeat([]byte{0xff}, 12)...)},
+		{usim.Selector{ID: fs.EFPLMNwAcT, Entries: pref, Size: 40}, selector},
+		{usim.Selector{ID: fs.EFOPLMNwAcT, Entries: pref, Size: 40}, selector},
+		{usim.PLMNList{ID: fs.EFFPLMN, Entries: []usim.PLMN{network}, Size: 12}, append([]byte{0, 0xf1, 0x10}, bytes.Repeat([]byte{0xff}, 9)...)},
+	}
+	store := files(t)
+	var targets []rfm.File
+	for _, tc := range fixtures {
+		id := tc.value.Format().FID
+		if err := store.AddFile(aid.USIM, fs.Path{id}, sim.File{Structure: fcp.Transparent, Data: make([]byte, len(tc.wire)), NoSFI: true}); err != nil {
+			t.Fatal(err)
+		}
+		targets = append(targets, rfm.Transparent(fs.Path{fs.ADF, id}, len(tc.wire)))
+	}
+	d := profile(t)
+	c, err := vcard.New(store, d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	k := secret(t, d.Keys[0])
+	h := header(fileTAR, 0, 1)
+	for i, tc := range fixtures {
+		h.CNTR++
+		accepted(t, exchange(t, c, h, k, must(t)(rfm.UpdateEF(targets[i], tc.value))))
+	}
+	batch, err := rfm.AuditReadBatch(targets...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.CNTR++
+	r := exchange(t, c, h, k, batch.Script)
+	raw, err := r.MarshalBinary()
+	if err != nil {
+		t.Fatal(err)
+	}
+	states, err := batch.Parse(raw)
+	if err != nil || len(states) != len(fixtures) {
+		t.Fatal(len(states), err)
+	}
+	for i, tc := range fixtures {
+		if !bytes.Equal(states[i].Raw, tc.wire) || len(states[i].Drift(tc.value)) != 0 {
+			t.Errorf("%x: %x want %x", targets[i].Path, states[i].Raw, tc.wire)
+		}
+	}
+}

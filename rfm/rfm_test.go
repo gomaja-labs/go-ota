@@ -177,3 +177,32 @@ func TestIndefiniteEvidence(t *testing.T) {
 		t.Fatal(got, err)
 	}
 }
+
+// A batch can be reused. Editing a returned path must not retarget a
+// later decode, or the other half of a read-before/read-after pair.
+func TestAuditPathOwnership(t *testing.T) {
+	f := Transparent(fs.Path{fs.ADF, fs.EFHPPLMN}, 1)
+	a, err := AuditReadBatch(f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wire := []byte{0xab, 8, 0x80, 1, 2, 0x23, 3, 7, 0x90, 0}
+	first, err := a.Parse(wire)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first[0].File.Path[1] = fs.EFSPN
+	next, err := a.Parse(wire)
+	if err != nil || len(next) != 1 || next[0].File.Path[1] != fs.EFHPPLMN || next[0].Value != usim.HPPLMN(7) {
+		t.Errorf("reused batch: %+v, %v", next, err)
+	}
+	pair := []byte{0xab, 13, 0x80, 1, 5, 0x23, 3, 6, 0x90, 0, 0x23, 3, 7, 0x90, 0}
+	evidence, err := ParseEvidence(f, pair)
+	if err != nil {
+		t.Fatal(err)
+	}
+	evidence.Before.File.Path[1] = fs.EFSPN
+	if evidence.After.File.Path[1] != fs.EFHPPLMN || f.Path[1] != fs.EFHPPLMN {
+		t.Error("shared evidence path")
+	}
+}

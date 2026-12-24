@@ -160,6 +160,28 @@ func TestPacketMutation(t *testing.T) {
 	}
 }
 
+// TS 102 225 §5.2 table 5 and TS 31.115 §7. The 3GPP binding
+// assigns 0B and 0C. Only 06 must remain bare even with keys.
+func TestReceiptStatusOctets(t *testing.T) {
+	h, c := fixture(t)
+	for n := range 256 {
+		wire, err := SealResponse(h, Status(n), nil, c, SMSPP)
+		if n >= 0x0d && n < 0xc0 || n == 0xff {
+			if !errors.Is(err, ErrPacket) {
+				t.Fatalf("reserved status %02x: %v", n, err)
+			}
+			continue
+		}
+		if err != nil {
+			t.Fatalf("sealing status %02x: %v", n, err)
+		}
+		r, err := OpenResponse(wire, h, c, SMSPP)
+		if err != nil || r.Status != Status(n) || r.Authenticated != (n != 0x06) {
+			t.Fatalf("status %02x: %+v, %v", n, r, err)
+		}
+	}
+}
+
 func TestPolicy(t *testing.T) {
 	h, c := fixture(t)
 	for _, change := range []func(*Header){
@@ -267,4 +289,93 @@ func FuzzPacket(f *testing.F) {
 			}
 		}
 	})
+}
+
+// TS 102 225 §§5.1–5.2 and TS 31.115 §§4.2, 4.4. Exercise both
+// directions with the same provisioned settings across block boundaries.
+func FuzzSecuredExchange(f *testing.F) {
+	base, aes := fixture(f)
+	key := unhex("0123456789abcdef23456789abcdef01")
+	legacy, err := NewTripleDES(LegacyOptIn, key, key)
+	if err != nil {
+		f.Fatal(err)
+	}
+	for i := range 6 {
+		f.Add(byte(i), uint64(i+1), bytes.Repeat([]byte{0xaa}, i*8+1), false)
+	}
+	f.Fuzz(func(t *testing.T, mode byte, counter uint64, data []byte, generic bool) {
+		if len(data) > 4096 {
+			return
+		}
+		h := base
+		h.CNTR = counter%MaxCounter + 1
+		var c Crypter = aes
+		switch mode % 6 {
+		case 0:
+			h.CCLength = 4
+		case 1:
+			h.SPI[0] = 0x1e
+		case 2:
+			h.KIc, h.KID = 0x15, 0x15
+			c = legacy
+		case 3, 4:
+			h.SPI = SPI{0x09, 5}
+			h.KIc, h.KID = 0, 1
+			if mode%6 == 4 {
+				h.KID = 5
+			}
+			c = nil
+		case 5:
+			h = Header{SPI: SPI{0, 1}, TAR: h.TAR}
+			c = nil
+		}
+		b := SMSPP
+		if generic {
+			b = Generic
+		}
+		wire, err := SealCommand(h, data, c, b)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cmd, err := OpenCommand(wire, c, b, h.CCLength)
+		if err != nil || cmd.SPI != h.SPI || cmd.KIc != h.KIc || cmd.KID != h.KID || cmd.TAR != h.TAR || cmd.CNTR != h.CNTR || cmd.Authenticated != (h.SPI.Integrity() == CC) || !bytes.Equal(cmd.Data, data) {
+			t.Fatalf("command mode %d: %v", mode, err)
+		}
+		reply, err := SealResponse(cmd.Header, OK, cmd.Data, c, b)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := OpenResponse(reply, h, c, b)
+		if err != nil || got.Status != OK || got.CNTR != h.CNTR || got.TAR != h.TAR || got.Authenticated != cmd.Authenticated || !bytes.Equal(got.Data, data) {
+			t.Fatalf("receipt mode %d: %v", mode, err)
+		}
+	})
+}
+
+// TS 102 225 §5.1.0. Without ciphering no block diffusion hides a short
+// comparison, so every bit of the checksum must be verified.
+func TestUncipheredChecksum(t *testing.T) {
+	h, c := fixture(t)
+	h.SPI[0] &^= 4
+	h.SPI[1] &^= 16
+	data := []byte("mutable")
+	for _, response := range []bool{false, true} {
+		raw, err := seal(h, response, OK, data, c, SMSPP)
+		if err != nil {
+			t.Fatal(err)
+		}
+		at := len(raw) - len(data) - 8
+		for i := range 64 {
+			bad := bytes.Clone(raw)
+			bad[at+i/8] ^= 1 << (i % 8)
+			if response {
+				_, err = OpenResponse(bad, h, c, SMSPP)
+			} else {
+				_, err = OpenCommand(bad, c, SMSPP)
+			}
+			if !errors.Is(err, ErrIntegrity) {
+				t.Fatalf("response %t bit %d: %v", response, i, err)
+			}
+		}
+	}
 }

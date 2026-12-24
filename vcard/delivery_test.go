@@ -698,3 +698,30 @@ func TestEarlyResponseRejectedResult(t *testing.T) {
 	}
 	checkDGI(t, c, 1)
 }
+
+// TS 102 226 §§5.2.2, 5.3. Unknown templates and broken lengths have
+// distinct error codes on both remote management routes.
+func TestSMSTemplateErrorCodes(t *testing.T) {
+	d := profile(t)
+	c := virtual(t, d)
+	k := secret(t, d.Keys[0])
+	var n uint64
+	for _, tar := range []aid.TAR{fileTAR, appTAR} {
+		for _, tc := range []struct {
+			body []byte
+			code byte
+		}{
+			{[]byte{0xab, 0}, 1},
+			{[]byte{0xaa, 1}, 2},
+			{[]byte{0xaa}, 3},
+		} {
+			n++
+			h := header(tar, n, 1)
+			p := open(t, download(t, c, seal(t, h, tc.body, k)).Report, h, k)
+			want := []byte{0xab, 6, 0x80, 1, 1, 0x90, 1, tc.code}
+			if !p.Authenticated || p.Status != scp80.OK || !bytes.Equal(p.Data, want) {
+				t.Errorf("TAR %x template %x: got %x, want %x", tar, tc.body, p.Data, want)
+			}
+		}
+	}
+}

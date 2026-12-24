@@ -20,14 +20,14 @@ func ExtractPoRFromDeliverReport(p TPDU) ([]byte, error) {
 	if p.SmsType() != tpdu.SmsDeliverReport || p.RPMessage != tpdu.RPAck && p.RPMessage != tpdu.RPError || p.RPMessage == tpdu.RPError && p.FailureCause() != tpdu.FCSUSIMDataDownloadError || p.RPMessage == tpdu.RPAck && p.FCS != 0 {
 		return nil, ErrSMS
 	}
-	info, d, err := fragment(p, ResponseIE)
+	info, d, err := fragment(&p, ResponseIE)
 	if err != nil || info.Total != 1 || len(d) > MaxAck-3 {
 		return nil, ErrSMS
 	}
 	return bytes.Clone(d), nil
 }
 
-func fragment(p TPDU, id byte) (tpdu.ConcatInfo, []byte, error) {
+func fragment(p *TPDU, id byte) (tpdu.ConcatInfo, []byte, error) {
 	var zero tpdu.ConcatInfo
 	switch id {
 	case CommandIE:
@@ -86,7 +86,8 @@ func fragment(p TPDU, id byte) (tpdu.ConcatInfo, []byte, error) {
 
 func assemble(parts []TPDU, id byte) ([]byte, error) {
 	var c Collector
-	for _, p := range parts {
+	for i := range parts {
+		p := &parts[i]
 		if id == ResponseIE && p.SmsType() != tpdu.SmsSubmit {
 			return nil, ErrSMS
 		}
@@ -109,12 +110,12 @@ func assemble(parts []TPDU, id byte) ([]byte, error) {
 // The originator and reference identify a message across service centres
 // (3GPP TS 23.040 V20.1.0 §§9.2.3.24.1, 9.2.3.24.8).
 type Collector struct {
-	parts, wire         [][]byte
-	info                tpdu.ConcatInfo
-	origin, destination tpdu.Address
-	pid                 byte
-	dcs                 tpdu.DCS
-	received            int
+	parts, wire [][]byte
+	info        tpdu.ConcatInfo
+	address     tpdu.Address
+	pid         byte
+	dcs         tpdu.DCS
+	received    int
 }
 
 func (c *Collector) Reset() { *c = Collector{} }
@@ -122,14 +123,14 @@ func (c *Collector) Reset() { *c = Collector{} }
 // Add ignores identical retransmissions. Conflicting segments return
 // ErrSMS without displacing any previously accepted data.
 func (c *Collector) Add(p TPDU) (packet []byte, complete bool, err error) {
-	info, d, err := fragment(p, CommandIE)
+	info, d, err := fragment(&p, CommandIE)
 	if err != nil {
 		return nil, false, err
 	}
 	if info.Total == 1 {
 		return bytes.Clone(d), true, nil
 	}
-	if err := c.insert(p, info, d); err != nil {
+	if err := c.insert(&p, info, d); err != nil {
 		return nil, false, err
 	}
 	if c.received != info.Total {
@@ -139,8 +140,14 @@ func (c *Collector) Add(p TPDU) (packet []byte, complete bool, err error) {
 	return bytes.Join(c.parts, nil), true, nil
 }
 
-func (c *Collector) insert(p TPDU, info tpdu.ConcatInfo, data []byte) error {
-	if c.parts != nil && (p.OA != c.origin || p.DA != c.destination || p.PID != c.pid || p.DCS != c.dcs ||
+func (c *Collector) insert(p *TPDU, info tpdu.ConcatInfo, data []byte) error {
+	// TS 23.040 §§9.2.2.1–2. Only TP-OA in DELIVER or TP-DA in
+	// SUBMIT is transmitted. The unused address can differ after parsing.
+	address := p.OA
+	if p.SmsType() == tpdu.SmsSubmit {
+		address = p.DA
+	}
+	if c.parts != nil && (address != c.address || p.PID != c.pid || p.DCS != c.dcs ||
 		info.Total != c.info.Total || info.Ref != c.info.Ref || info.Ref16Bit != c.info.Ref16Bit) {
 		return ErrSMS
 	}
@@ -149,12 +156,12 @@ func (c *Collector) insert(p TPDU, info tpdu.ConcatInfo, data []byte) error {
 		return err
 	}
 	// Allocate by the validated segment count (at most 255), independent
-	// of the number of transmissions. Own both snapshots across Add calls.
+	// of the number of transmissions.
 	if c.parts == nil {
-		c.origin, c.destination, c.pid, c.dcs = p.OA, p.DA, p.PID, p.DCS
+		c.address, c.pid, c.dcs = address, p.PID, p.DCS
 		c.info = info
-		c.parts = make([][]byte, info.Total)
-		c.wire = make([][]byte, info.Total)
+		slots := make([][]byte, 2*info.Total)
+		c.parts, c.wire = slots[:info.Total:info.Total], slots[info.Total:]
 	}
 	i := info.Seqno - 1
 	if c.wire[i] != nil {
@@ -163,7 +170,13 @@ func (c *Collector) insert(p TPDU, info tpdu.ConcatInfo, data []byte) error {
 		}
 		return nil
 	}
-	c.wire[i], c.parts[i] = wire, bytes.Clone(data)
+	// TP-UD ends both DELIVER and SUBMIT (TS 23.040 §§9.2.2.1–2).
+	// For binary data the owned TPDU snapshot already contains the
+	// exact payload after the UDH, even with an implicit response UDH.
+	if !bytes.HasSuffix(wire, data) {
+		return ErrSMS
+	}
+	c.wire[i], c.parts[i] = wire, wire[len(wire)-len(data):]
 	c.received++
 	return nil
 }

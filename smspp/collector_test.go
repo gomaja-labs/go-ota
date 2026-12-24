@@ -145,3 +145,118 @@ func TestDuplicateSegments(t *testing.T) {
 		}
 	}
 }
+
+// TS 31.115 §§4.1, 4.3, 4.5 permit either IE order and a missing
+// TP-UDHI on a UICC-originated response. Check the actual binary TPDUs.
+func FuzzMultipartReceipt(f *testing.F) {
+	for i := range 8 {
+		f.Add(byte(i), uint16(138+i*133), []byte{0, 0x71, 0xff})
+	}
+	f.Fuzz(func(t *testing.T, mode byte, size uint16, pattern []byte) {
+		if len(pattern) == 0 || len(pattern) > 1024 {
+			return
+		}
+		n := 138 + int(size)%4096
+		data := bytes.Repeat(pattern, n/len(pattern)+1)[:n]
+		opts := Options{Destination: "+12025550123", Reference: 42, Ref16Bit: mode&1 != 0, MissingUDHI: mode&2 != 0, MR: 254}
+		if opts.Ref16Bit {
+			opts.Reference = 0xabcd
+		}
+		parts, err := Submit(data, opts)
+		if err != nil || len(parts) < 2 {
+			t.Fatal(len(parts), err)
+		}
+		if mode&4 != 0 && !opts.MissingUDHI {
+			slices.Reverse(parts[0].UDH)
+		}
+		for i := range parts {
+			raw, err := parts[i].MarshalBinary()
+			if err != nil {
+				t.Fatal(err)
+			}
+			parts[i], err = ParseSubmit(raw)
+			if err != nil || parts[i].MR != opts.MR+byte(i) {
+				t.Fatal(i, err)
+			}
+		}
+		slices.Reverse(parts)
+		parts = append(parts, parts[0])
+		got, err := ExtractPoRFromSubmit(parts)
+		if err != nil || !bytes.Equal(got, data) {
+			t.Fatalf("mode %d, %d segments: %v", mode, len(parts), err)
+		}
+	})
+}
+
+// TS 31.115 §§4.1, 4.3. CPI has a zero-length value in either position.
+// The UDH length must include both complete information elements.
+func TestCommandHeaderOrder(t *testing.T) {
+	packet := bytes.Repeat([]byte{0x5a}, 300)
+	for _, wide := range []bool{false, true} {
+		parts, err := Deliver(packet, Options{Originator: "+12025550123", Reference: 42, Ref16Bit: wide})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for range 2 {
+			slices.Reverse(parts[0].UDH)
+			raw, err := parts[0].MarshalBinary()
+			if err != nil {
+				t.Fatal(err)
+			}
+			parts[0], err = ParseDeliver(raw)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got, err := ExtractCommand(parts); err != nil || !bytes.Equal(got, packet) {
+				t.Fatalf("UDH %x: %v", parts[0].UDH, err)
+			}
+			udh, err := parts[0].UDH.MarshalBinary()
+			if err != nil {
+				t.Fatal(err)
+			}
+			offset := len(raw) - len(parts[0].UD) - len(udh)
+			for _, index := range []int{0, bytes.Index(udh, []byte{CommandIE, 0}) + 1} {
+				bad := bytes.Clone(raw)
+				if index == 0 {
+					bad[offset]--
+				} else {
+					bad[offset+index] = 1
+				}
+				p, err := ParseDeliver(bad)
+				if err == nil {
+					if _, err := ExtractCommand(append([]TPDU{p}, parts[1:]...)); err == nil {
+						t.Fatalf("accepted malformed UDH %x", bad[offset:offset+len(udh)])
+					}
+				}
+			}
+		}
+	}
+}
+
+func TestSubmitAddress(t *testing.T) {
+	packet := bytes.Repeat([]byte{0x5a}, 200)
+	makeParts := func(number string) []TPDU {
+		t.Helper()
+		parts, err := Submit(packet, Options{Destination: number, Reference: 42})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return parts
+	}
+	parts := makeParts("+12025550123")
+	raw, err := parts[0].MarshalBinary()
+	if err != nil {
+		t.Fatal(err)
+	}
+	parts[0], err = ParseSubmit(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := ExtractPoRFromSubmit(parts); err != nil || !bytes.Equal(got, packet) {
+		t.Errorf("mixed generated and parsed segments: %v", err)
+	}
+	parts[1] = makeParts("+12025550124")[1]
+	if _, err := ExtractPoRFromSubmit(parts); !errors.Is(err, ErrSMS) {
+		t.Fatal("mixed destinations", err)
+	}
+}

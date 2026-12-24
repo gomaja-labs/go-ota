@@ -38,6 +38,8 @@ func (d *Decoder) Feed(data []byte) (Message, error) {
 		return m, err
 	}
 	d.state = parser{}
+	// Complete bodies own their storage. Leave any pipelined frame intact.
+	clear(d.buf[:n])
 	d.buf = d.buf[n:]
 	if len(d.buf) == 0 {
 		d.buf = nil

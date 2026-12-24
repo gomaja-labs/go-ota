@@ -79,22 +79,24 @@ func LoadAndInstall(capBytes []byte, p InstallParams, maxScriptBytes int) ([]scr
 	return pack(f, append(commands, end), maxScriptBytes)
 }
 
-// Measure the actual BER and APDU overhead. Both length fields can
-// change size at the boundary, and LOAD includes Le whereas STORE may not.
+// TS 102 226 §§5.1.1, 5.2.1, 8.2.1.4, 8.2.1.8. A short block has
+// a five-octet header. LOAD adds Le, or GET RESPONSE in compact mode.
 func blockLimit(f script.Format, budget int, load bool) int {
 	lo, hi := 0, 256
 	for lo+1 < hi {
 		n := (lo + hi) / 2
-		c := apdu.Command{CLA: 0x80, INS: 0xe2, Data: make([]byte, n)}
+		size := 5 + n
 		if load {
-			c.INS, c.Le = 0xe8, 256
+			if f == script.Compact {
+				size += 5
+			} else {
+				size++
+			}
 		}
-		builder := script.New(f)
 		if f != script.Compact {
-			builder.Chain(script.More)
+			size = expandedSize(f, 3+objectSize(size))
 		}
-		b, err := builder.APDU(c).Bytes()
-		if err == nil && len(b) <= budget {
+		if size <= budget {
 			lo = n
 		} else {
 			hi = n
@@ -136,10 +138,17 @@ func pack(f script.Format, commands []apdu.Command, budget int) ([]script.Script
 		return scripts, nil
 	}
 	// TS 102 226 V19.0.0 §§5.2.1, 5.2.1.4. Try the entire body
-	// before reserving the three octets of a chaining object.
+	// before reserving the three octets of a chaining object. The only
+	// other objects emitted by makeScript are channel-zero C-APDUs.
+	if f != script.Definite && f != script.Indefinite {
+		return nil, script.ErrScript
+	}
 	sizes := make([]int, len(commands))
 	total := 0
 	for i, a := range commands {
+		if apdu.Channel(a.CLA) != 0 {
+			return nil, script.ErrScript
+		}
 		n, err := commandSize(a)
 		if err != nil {
 			return nil, err
@@ -147,7 +156,7 @@ func pack(f script.Format, commands []apdu.Command, budget int) ([]script.Script
 		sizes[i] = n
 		total += n
 	}
-	chained := expandedSize(f, total) > budget
+	chained := expandedSize(f, total) > budget || total > tlv.Max || len(commands) > script.MaxObjects
 	var scripts []script.Script
 	for start := 0; start < len(commands); {
 		end := len(commands)
@@ -155,7 +164,8 @@ func pack(f script.Format, commands []apdu.Command, budget int) ([]script.Script
 		if chained {
 			body := 3
 			end = start
-			for end < len(commands) && expandedSize(f, body+sizes[end]) <= budget {
+			for end < len(commands) && end-start < script.MaxObjects-1 &&
+				body+sizes[end] <= tlv.Max && expandedSize(f, body+sizes[end]) <= budget {
 				body += sizes[end]
 				end++
 			}
@@ -169,15 +179,7 @@ func pack(f script.Format, commands []apdu.Command, budget int) ([]script.Script
 				chain = script.Last
 			}
 		}
-		s := makeScript(f, chain, commands[start:end])
-		wire, err := s.MarshalBinary()
-		if err != nil {
-			return nil, err
-		}
-		if len(wire) > budget {
-			return nil, ErrBudget
-		}
-		scripts = append(scripts, s)
+		scripts = append(scripts, makeScript(f, chain, commands[start:end]))
 		start = end
 	}
 	return scripts, nil

@@ -66,3 +66,30 @@ func FuzzDownload(f *testing.F) {
 		}
 	})
 }
+
+// TS 102 225 §5.1.4 and TS 102 226 §7. Check the persisted EF and
+// counter after a reset, including receipts sent by SMS-SUBMIT.
+func FuzzCardUpdate(f *testing.F) {
+	f.Add(byte(7), uint16(1), false)
+	f.Add(byte(0), uint16(256), true)
+	d := profile(f)
+	key := secret(f, d.Keys[0])
+	f.Fuzz(func(t *testing.T, value byte, start uint16, submit bool) {
+		c := virtual(t, d)
+		h := header(fileTAR, uint64(start)+1, 1)
+		if submit {
+			h.SPI[1] |= 0x20
+		}
+		value %= 81
+		accepted(t, exchange(t, c, h, key, must(t)(rfm.UpdateEF(hp, usim.HPPLMN(value)))))
+		c.Reset()
+		h.CNTR++
+		got := accepted(t, exchange(t, c, h, key, must(t)(rfm.ReadEF(hp))))
+		if !bytes.Equal(got.Data, []byte{value}) {
+			t.Fatalf("read %x after writing %02x", got.Data, value)
+		}
+		if n, ok := c.Counter(d.AID, 1); !ok || n != h.CNTR {
+			t.Fatalf("counter %d, want %d", n, h.CNTR)
+		}
+	})
+}

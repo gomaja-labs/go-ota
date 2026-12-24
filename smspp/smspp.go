@@ -78,15 +78,17 @@ func segment(p TPDU, packet []byte, o Options, id byte) ([]TPDU, error) {
 	if err != nil {
 		return nil, err
 	}
-	for i := range parts {
-		if id == ResponseIE && o.MissingUDHI {
+	if id == ResponseIE && o.MissingUDHI {
+		for i := range parts {
 			if err = omit(&parts[i]); err != nil {
 				return nil, err
 			}
 		}
-		if _, err = parts[i].MarshalBinary(); err != nil {
-			return nil, err
-		}
+	}
+	// Segment bounds each binary TP-UD. Validate the shared address and
+	// timestamp once on the segment with the largest UDH (TS 31.115 §§4.3, 4.5).
+	if _, err = parts[0].MarshalBinary(); err != nil {
+		return nil, err
 	}
 	return parts, nil
 }
@@ -155,7 +157,7 @@ func parse(raw []byte, d tpdu.Direction, rp tpdu.RPMessage, want tpdu.SmsType) (
 // EnvelopeSMSPP wraps a DELIVER TPDU with the service-centre address
 // (TON/NPI and digits, no length octet) in an 80 C2 00 00 command.
 func EnvelopeSMSPP(p TPDU, scAddr []byte) (apdu.Command, error) {
-	if _, _, err := fragment(p, CommandIE); err != nil {
+	if _, _, err := fragment(&p, CommandIE); err != nil {
 		return apdu.Command{}, err
 	}
 	raw, err := p.MarshalBinary()

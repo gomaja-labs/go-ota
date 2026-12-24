@@ -159,7 +159,15 @@ func template(e registry.Entry, scope cmd.Scope, criteria []bertlv.TLV, projecti
 		}
 	}
 	for _, want := range criteria {
-		if want.Tag.Constructed() || !slices.ContainsFunc(fields, func(x bertlv.TLV) bool { return x.Tag == want.Tag && bytes.Equal(x.Value, want.Value) }) {
+		// GPCS v2.3.1 §11.4.2.3, table 11-35. Ignore unsupported
+		// search criteria. A supported field absent from this particular
+		// entry is still a non-match. Apply projection only after matching.
+		switch want.Tag {
+		case 0x4f, 0x5c, 0x9f70, 0xc5, 0xcc, 0xc4, 0xce, 0x84:
+		default:
+			continue
+		}
+		if !slices.ContainsFunc(fields, func(x bertlv.TLV) bool { return x.Tag == want.Tag && bytes.Equal(x.Value, want.Value) }) {
 			return nil, nil
 		}
 	}
