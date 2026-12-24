@@ -3,8 +3,8 @@ module github.com/gomaja-labs/go-ota
 go 1.26
 
 require (
-	github.com/gomaja-labs/go-gp-card v0.0.0-20261223021901-9ef2ed532234
-	github.com/gomaja-labs/go-tls-psk v0.0.0-20261223010616-531fe1c57385
-	github.com/gomaja-labs/go-uicc v0.0.0-20261223012855-c069180a0a2c
-	github.com/gomaja/go-sms v0.0.0-20261223000457-46043c0a60e9
+	github.com/gomaja-labs/go-gp-card v0.0.0-20261224163934-55942b1fc66b
+	github.com/gomaja-labs/go-tls-psk v0.0.0-20261224161347-0b7e23e6a1e3
+	github.com/gomaja-labs/go-uicc v0.0.0-20261224160617-df2e5e8e45ad
+	github.com/gomaja/go-sms v0.0.0-20261224162129-5c067327de79
 )
