@@ -128,10 +128,12 @@ func (c *SoftwareCrypter) Algorithm() Algorithm {
 	return c.alg
 }
 
-func (c *SoftwareCrypter) Encrypt(plain []byte) ([]byte, error)      { return c.cbc(plain, false) }
-func (c *SoftwareCrypter) Decrypt(ciphertext []byte) ([]byte, error) { return c.cbc(ciphertext, true) }
+func (c *SoftwareCrypter) Encrypt(plain []byte) ([]byte, error) { return c.cbc(nil, plain, false) }
+func (c *SoftwareCrypter) Decrypt(ciphertext []byte) ([]byte, error) {
+	return c.cbc(nil, ciphertext, true)
+}
 
-func (c *SoftwareCrypter) cbc(src []byte, decrypt bool) ([]byte, error) {
+func (c *SoftwareCrypter) cbc(out, src []byte, decrypt bool) ([]byte, error) {
 	if c == nil || c.enc == nil {
 		return nil, ErrKey
 	}
@@ -146,7 +148,9 @@ func (c *SoftwareCrypter) cbc(src []byte, decrypt bool) ([]byte, error) {
 	} else {
 		mode = cipher.NewCBCEncrypter(c.enc, iv)
 	}
-	out := make([]byte, len(src))
+	if out == nil {
+		out = make([]byte, len(src))
+	}
 	mode.CryptBlocks(out, src)
 	return out, nil
 }

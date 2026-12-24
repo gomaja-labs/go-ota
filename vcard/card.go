@@ -66,13 +66,23 @@ type Domain struct {
 type slot struct {
 	keys      keyset.KeySet
 	macLength int
+	transport *scp80.SoftwareCrypter
 }
 
+// Called under Card.mu. PUT KEY replaces the entire slot, so a receipt
+// in flight still uses the original cipher (TS 102 226 §8.2.1.5.0).
 func (s *slot) crypter() (*scp80.SoftwareCrypter, error) {
+	if s.transport != nil {
+		return s.transport, nil
+	}
 	enc, mac := s.keys.Keys[0].Bytes(), s.keys.Keys[1].Bytes()
 	defer clear(enc)
 	defer clear(mac)
-	return scp80.NewAES(enc, mac)
+	c, err := scp80.NewAES(enc, mac)
+	if err == nil {
+		s.transport = c
+	}
+	return c, err
 }
 
 type domain struct {

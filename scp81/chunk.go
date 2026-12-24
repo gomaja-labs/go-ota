@@ -41,6 +41,10 @@ func (s *parser) chunks(p Profile, b []byte) error {
 		s.scan = s.pos
 		if s.trailer {
 			if line == "" {
+				// The final CRLF is part of the framing (RFC 9112 §7.1).
+				if s.pos-s.start-len(s.m.Body) > maxOverhead {
+					return ErrLimit
+				}
 				return nil
 			}
 			name, _, err := field(line)

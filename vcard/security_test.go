@@ -230,6 +230,21 @@ func TestRemoteFileSemantics(t *testing.T) {
 			t.Fatal(res)
 		}
 		selectFile.Data = []byte{0x6f, 0x76}
+		// TS 102 221 §§11.1.5–6 and TS 102 226 §7.1. An absolute
+		// UPDATE RECORD must leave the adjacent record untouched.
+		want := []byte{byte(f), 0x80, 0xff}
+		update, err := apdu.UpdateRecord(1, want)
+		if err != nil {
+			t.Fatal(err)
+		}
+		first, err := apdu.ReadRecord(1, len(want))
+		if err != nil {
+			t.Fatal(err)
+		}
+		written := run(script.New(f).APDU(selectFile).APDU(update).APDU(first))
+		if data := accepted(t, written).Data; !bytes.Equal(data, want) {
+			t.Fatalf("format %d, record 1: %x, want %x", f, data, want)
+		}
 		record, err := apdu.ReadRecord(2, 256)
 		if err != nil {
 			t.Fatal(err)

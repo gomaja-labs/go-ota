@@ -14,6 +14,33 @@ import (
 	"github.com/gomaja-labs/go-uicc/apdu"
 )
 
+func TestBlockLimit(t *testing.T) {
+	for _, format := range []script.Format{script.Compact, script.Definite, script.Indefinite} {
+		for _, load := range []bool{false, true} {
+			for n := 1; n <= 255; n++ {
+				a := apdu.Command{CLA: 0x80, INS: 0xe2, Data: make([]byte, n)}
+				if load {
+					a.INS, a.Le = 0xe8, 256
+				}
+				b := script.New(format)
+				if format != script.Compact {
+					b.Chain(script.More)
+				}
+				wire, err := b.APDU(a).Bytes()
+				if err != nil {
+					t.Fatal(err)
+				}
+				for _, short := range []int{0, 1} {
+					budget := len(wire) - short
+					if got := blockLimit(format, budget, load); got != n-short {
+						t.Fatalf("format %v, load %t, budget %d: got %d, want %d", format, load, budget, got, n-short)
+					}
+				}
+			}
+		}
+	}
+}
+
 func TestLoadAndInstall(t *testing.T) {
 	raw := testkit.CAP(t)
 	f, err := cap.Parse(raw)

@@ -106,6 +106,14 @@ func (c *Card) execute(ctx context.Context, r *route, kvn byte, b []byte, tail *
 		if len(b) > 0 && b[0]&3 == 0 {
 			return (script.Response{Format: script.Compact, Executed: 1, APDUs: []apdu.Response{status(apdu.SWBadData)}}).MarshalBinary()
 		}
+		// TS 102 226 §§5.2.2 (table 5.12), 5.3. Apply the same
+		// format diagnostics to the outer template and its objects.
+		if len(b) > 0 && b[0] != 0xaa && b[0] != 0xae {
+			return failure(f, 1, script.BadFormat, 1)
+		}
+		if len(b) == 1 {
+			return failure(f, 1, script.BadFormat, 3)
+		}
 		return failure(f, 1, script.BadFormat, 2)
 	}
 	var step byte

@@ -103,3 +103,49 @@ func FuzzPush(f *testing.F) {
 		}
 	})
 }
+
+// TS 102 226 §9.2 and Amendment B §3.7. Exercise both profiles with
+// a short PUSH APDU and a whole-second retry timer.
+func FuzzTriggerExchange(f *testing.F) {
+	f.Add(false, uint16(3), uint16(61), []byte{1})
+	f.Add(true, uint16(255), uint16(3600), bytes.Repeat([]byte{1}, 120))
+	f.Fuzz(func(t *testing.T, modern bool, count, seconds uint16, report []byte) {
+		if len(report) > 120 {
+			return
+		}
+		p := CardProfile{Version: AmendBv113}
+		v := Trigger{
+			Host: "ras.example", URI: "/a", AgentID: "test",
+			Security: &Security{Identity: "card", KeyVersion: 0x40, KeyID: 1},
+			Retry:    &Retry{Count: count, Delay: time.Duration(seconds) * time.Second, Report: report},
+		}
+		if modern {
+			p.Version = AmendBv12
+			v.DNS = &DNS{FQDN: v.Host, Connection: []ctlv.TLV{{Tag: cat.TagTransport, Value: []byte{1, 0, 53}}}}
+		}
+		b, err := v.Encode(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		a, err := PushCommand(OpenBIP, b)
+		if err != nil {
+			t.Fatal(err)
+		}
+		wire, err := a.MarshalBinary()
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := ParseCommand(wire)
+		if err != nil || got.P2 != byte(OpenBIP) || !bytes.Equal(got.Data, b) {
+			t.Fatal("PUSH mismatch", err)
+		}
+		x, err := Parse(got.Data, p)
+		if err != nil || x.Retry == nil || x.Retry.Count != count || x.Retry.Delay != v.Retry.Delay || !bytes.Equal(x.Retry.Report, report) {
+			t.Fatal("retry mismatch", err)
+		}
+		again, err := x.Encode(p)
+		if err != nil || !bytes.Equal(again, b) {
+			t.Fatal("trigger mismatch", err)
+		}
+	})
+}

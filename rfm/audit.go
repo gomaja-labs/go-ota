@@ -156,6 +156,9 @@ func parse(s script.Script, files []File, raw []byte) ([]State, error) {
 		if err != nil {
 			return nil, err
 		}
+		// Each result owns its selection path. Batch.Parse may run again
+		// while a caller is preparing a rollback from earlier evidence.
+		f.Path = slices.Clone(f.Path)
 		states[i] = State{File: f, Raw: images[i], Value: value}
 	}
 	return states, nil

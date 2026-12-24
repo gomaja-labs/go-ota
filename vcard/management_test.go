@@ -384,3 +384,34 @@ func TestCompactLoadContext(t *testing.T) {
 		}
 	}
 }
+
+// GPCS v2.3.1 §11.4.2.3, table 11-35. An unsupported qualifier
+// must not discard matching entries or cancel a supported qualifier.
+func TestStatusOptionalCriteria(t *testing.T) {
+	d := profile(t)
+	c := virtual(t, d)
+	key := secret(t, d.Keys[0])
+	h := header(appTAR, 0, 1)
+	for _, tc := range []struct {
+		state registry.State
+		want  apdu.StatusWord
+	}{{registry.Secured, apdu.SWSuccess}, {registry.CardLocked, apdu.SWNotFound}} {
+		q := cmd.StatusQuery{
+			Scope:    cmd.Issuer | cmd.Applications,
+			Criteria: []bertlv.TLV{{Tag: 0x9f70, Value: []byte{byte(tc.state)}}, {Tag: 0x53, Value: []byte{1}}},
+			Tags:     []bertlv.Tag{0x4f},
+		}
+		h.CNTR++
+		got := last(t, exchange(t, c, h, key, must(t)(ram.GetStatus(q))))
+		if got.SW != tc.want {
+			t.Errorf("state %02x: %v, want %v", tc.state, got.SW, tc.want)
+			continue
+		}
+		if got.SW == apdu.SWSuccess {
+			entries, more, err := q.ParseUICC(got)
+			if err != nil || more || len(entries) != 1 || entries[0].AID != d.AID || entries[0].HasState {
+				t.Fatalf("projection %x: %v", got.Data, err)
+			}
+		}
+	}
+}

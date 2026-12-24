@@ -41,3 +41,47 @@ func FuzzHTTP(f *testing.F) {
 		}
 	})
 }
+
+// Amendment B §§3.4.1–2. A valid POST or reply must survive a split
+// inside any header, chunk or entity without consuming the next frame.
+func FuzzAdminExchange(f *testing.F) {
+	for i := range 8 {
+		f.Add(byte(i), uint16(32*i), []byte{0x80, 1, 1})
+	}
+	f.Fuzz(func(t *testing.T, mode byte, split uint16, body []byte) {
+		if len(body) < 1 || len(body) > 8192 {
+			return
+		}
+		m := Message{Kind: RAM, Body: body, Chunked: mode&1 != 0}
+		if mode&2 != 0 {
+			m.Kind = RFM
+		}
+		if mode&4 != 0 {
+			m.Code, m.NextURI = 200, "/result"
+			m.Target = "\xf0\x00\x00\x00\x01"
+		} else {
+			m.Host, m.URI, m.From = "ras.example", "/result", "test"
+			m.ScriptStatus, m.Resume, m.ExpectContinue = Delivered, mode&8 != 0, mode&16 != 0
+		}
+		p := Profile{ChunkSize: 1 + int(mode>>3), MaxBody: len(body)}
+		wire, err := p.Marshal(m)
+		if err != nil {
+			t.Fatal(err)
+		}
+		mid := int(split) % (len(wire) + 1)
+		d := Decoder{Profile: p}
+		got, err := d.Feed(wire[:mid])
+		if mid < len(wire) {
+			if !errors.Is(err, ErrNeedMore) && !errors.Is(err, ErrContinue) {
+				t.Fatal(mid, err)
+			}
+			got, err = d.Feed(append(bytes.Clone(wire[mid:]), done+"\r\n"...))
+			if d.Buffered() != len(done)+2 {
+				t.Fatal(d.Buffered(), err)
+			}
+		}
+		if err != nil || !reflect.DeepEqual(got, m) {
+			t.Fatalf("mode %d split %d: %v", mode, mid, err)
+		}
+	})
+}

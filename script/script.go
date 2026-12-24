@@ -191,9 +191,12 @@ func wrap(f Format, tag byte, body []byte) ([]byte, error) {
 	}
 	switch f {
 	case Definite:
-		return tlv.Append(nil, tag, body), nil
+		return tlv.Append(make([]byte, 0, len(body)+5), tag, body), nil
 	case Indefinite:
-		return append(append([]byte{tag + 4, 0x80}, body...), 0, 0), nil
+		out := make([]byte, len(body)+4)
+		out[0], out[1] = tag+4, 0x80
+		copy(out[2:], body)
+		return out, nil
 	}
 	return nil, ErrScript
 }
@@ -221,7 +224,10 @@ func (s Script) MarshalBinary() ([]byte, error) {
 		return compact(s.Commands)
 	}
 	var v validation
-	var body []byte
+	// Most single-SMS scripts fit in this temporary buffer. The returned
+	// template owns its storage independently of the APDUs.
+	var scratch [137]byte
+	body := scratch[:0]
 	for i, c := range s.Commands {
 		if err := v.check(c, i); err != nil {
 			return nil, fmt.Errorf("command %d: %w", i+1, err)
@@ -251,21 +257,29 @@ func Parse(b []byte) (Script, error) {
 	return s, nil
 }
 
-// prematureEOC checks object boundaries including the final EOC before
-// any prefix can be executed (TS 102 226 V19.0.0 table 5.2a). A malformed
+// Count complete objects for allocation and check the final EOC before
+// executing any prefix (TS 102 226 V19.0.0 table 5.2a). A malformed
 // object can precede the marker. Only its length is needed to skip it.
-func prematureEOC(rest []byte) bool {
+func objectCapacity(rest []byte, indefinite bool) (int, error) {
+	// Bound speculative allocation. Only indefinite templates need the
+	// scan to continue past the reservation for the EOC check.
+	const reserve = 128
+	n := 0
 	for len(rest) > 2 {
-		if rest[0] == 0 && rest[1] == 0 {
-			return true
+		if indefinite && rest[0] == 0 && rest[1] == 0 {
+			return 0, ErrScript
 		}
 		_, _, next, ok := tlv.Take(rest)
 		if !ok {
 			break // ParsePrefix reports the broken object length.
 		}
 		rest = next
+		n++
+		if n == reserve && !indefinite {
+			break
+		}
 	}
-	return false
+	return min(n, reserve), nil
 }
 
 // ParsePrefix is for card-side execution. If an expanded command object is
@@ -284,10 +298,21 @@ func ParsePrefix(b []byte) (Script, error) {
 		f = Indefinite
 	}
 	body, err := unwrap(f, 0xaa, b)
-	if err != nil || len(body) == 0 || f == Indefinite && prematureEOC(b[2:]) {
+	if err != nil || len(body) == 0 {
 		return Script{}, ErrScript
 	}
 	s := Script{Format: f}
+	var capacity int
+	if f == Indefinite || len(body) > 16 {
+		objects := body
+		if f == Indefinite {
+			objects = b[2:]
+		}
+		capacity, err = objectCapacity(objects, f == Indefinite)
+		if err != nil {
+			return Script{}, err
+		}
+	}
 	var v validation
 	for len(body) > 0 {
 		i := len(s.Commands)
@@ -315,6 +340,9 @@ func ParsePrefix(b []byte) (Script, error) {
 		}
 		if err := v.check(c, i); err != nil {
 			return s, &FormatError{i + 1, 2}
+		}
+		if i == 0 && capacity > 1 {
+			s.Commands = make([]Command, 0, capacity)
 		}
 		s.Commands = append(s.Commands, c)
 		body = r

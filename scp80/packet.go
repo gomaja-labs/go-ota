@@ -81,18 +81,30 @@ func seal(h Header, response bool, status Status, data []byte, c Crypter, b Bind
 	packet = append(packet, data...)
 	packet = append(packet, make([]byte, pad)...)
 	if p.size != 0 {
-		check, err := checkBytes(b, response, packet[:at], packet[at+p.size:], p, c)
+		check, err := checkBytes(b, response, packet[:at], nil, packet[at+p.size:], p, c)
 		if err != nil {
+			clear(packet)
 			return nil, err
 		}
-		copy(packet[at:], check)
+		copy(packet[at:], check[:p.size])
 	}
 	if p.block > 0 {
+		// The packet is private until sealing completes. External providers
+		// still see the original read-only Crypter interface.
+		if sw, ok := c.(*SoftwareCrypter); ok {
+			if _, err := sw.cbc(packet[start:], packet[start:], false); err != nil {
+				clear(packet)
+				return nil, err
+			}
+			return packet, nil
+		}
 		enc, err := c.Encrypt(packet[start:])
 		if err != nil {
+			clear(packet)
 			return nil, err
 		}
 		if len(enc) != len(packet)-start {
+			clear(packet)
 			return nil, ErrKey
 		}
 		copy(packet[start:], enc)
@@ -100,11 +112,16 @@ func seal(h Header, response bool, status Status, data []byte, c Crypter, b Bind
 	return packet, nil
 }
 
-func checkBytes(b Binding, response bool, head, tail []byte, p protection, c Crypter) ([]byte, error) {
-	input := bytes.Join([][]byte{b.CheckPrefix(response), head, tail}, nil)
+// TS 102 225 §§5.1.0, 5.2. Skip the check itself and include padding.
+// On receive the header spans the wire and the decrypted body. Join
+// those portions directly and detach even a provider's aliased result.
+func checkBytes(b Binding, response bool, head, private, tail []byte, p protection, c Crypter) ([16]byte, error) {
+	input := bytes.Join([][]byte{b.CheckPrefix(response), head, private, tail}, nil)
 	defer clear(input)
 	check, err := checksum(input, p.size, p.integrity, c)
-	return bytes.Clone(check), err
+	var tag [16]byte
+	copy(tag[:], check)
+	return tag, err
 }
 
 // OpenCommand pins CC to eight bytes by default. Pass one provisioned
@@ -193,13 +210,11 @@ func open(raw []byte, pos int, f Frame, h Header, c Crypter, b Binding) (Respons
 	}
 	data := body[private+p.size:]
 	if p.size != 0 {
-		head := append(bytes.Clone(raw[:pos]), body[:private]...)
-		defer clear(head)
-		tag, err := checkBytes(b, f.Response, head, data, p, c)
+		tag, err := checkBytes(b, f.Response, raw[:pos], body[:private], data, p, c)
 		if err != nil {
 			return Response{}, err
 		}
-		if subtle.ConstantTimeCompare(tag, body[private:private+p.size]) != 1 {
+		if subtle.ConstantTimeCompare(tag[:p.size], body[private:private+p.size]) != 1 {
 			return Response{}, ErrIntegrity
 		}
 	}

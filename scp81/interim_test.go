@@ -86,6 +86,7 @@ func TestAgentInterim(t *testing.T) {
 		err        error
 	}{
 		{"unsolicited", continueReply + hintsReply + done + "\r\n", nil},
+		{"unrequested switch", "HTTP/1.1 101 Switching Protocols\r\n\r\n" + done + "\r\n", ErrSession},
 		{"at limit", strings.Repeat(hintsReply+continueReply, 4) + done + "\r\n", nil},
 		{"over limit", strings.Repeat(continueReply, 9) + done + "\r\n", ErrLimit},
 		{"final followed by interim", done + "\r\n" + continueReply, ErrSession},

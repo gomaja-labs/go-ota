@@ -113,6 +113,9 @@ func (a *Agent) RunPSK(ctx context.Context, raw net.Conn, cfg *tlspsk.Config) er
 		err = a.run(ctx, c)
 	}
 	if _, ok := errors.AsType[tlspsk.AlertError](err); ok {
+		if a.pending != nil {
+			clear(a.pending.Body)
+		}
 		a.pending = nil
 	}
 	return err
@@ -124,6 +127,7 @@ func (a *Agent) run(ctx context.Context, c net.Conn) error {
 	}
 	return withContext(ctx, c, func() error {
 		stream := exchange{Conn: c, Decoder: Decoder{Profile: a.Profile}}
+		defer stream.erase()
 		req := Message{From: a.From, Host: a.Host, URI: a.URI, Resume: a.Resume}
 		if a.pending != nil {
 			req = *a.pending
@@ -137,16 +141,21 @@ func (a *Agent) run(ctx context.Context, c net.Conn) error {
 			a.pending = nil
 			wire, err := a.Profile.Marshal(req)
 			if err != nil {
+				clear(req.Body)
 				return err
 			}
 			reply, err := stream.post(wire, req.ExpectContinue, a.ContinueTimeout)
+			clear(wire)
 			if err != nil {
 				var status *HTTPError
 				if !errors.As(err, &status) && !errors.Is(err, ErrHTTP) && !errors.Is(err, ErrSession) && !errors.Is(err, ErrLimit) && !errors.Is(err, ErrExpectation) {
 					a.pending = &req
+				} else {
+					clear(req.Body)
 				}
 				return err
 			}
+			clear(req.Body)
 			// Amendment B v1.2 §§3.4–3.5. Only a final successful reply
 			// acknowledges a result, even if it also carries a new script.
 			if req.ScriptStatus != "" && a.AfterResult != nil {
@@ -256,6 +265,11 @@ func (x *exchange) readReply(awaitContinue bool, remaining *int) (Message, error
 				return Message{}, ErrSession
 			}
 			return m, nil
+		}
+		// RFC 9110 §§7.8, 15.2.2. We never request an upgrade, so
+		// a 101 cannot be followed by another HTTP response here.
+		if m.Code == 101 {
+			return Message{}, ErrSession
 		}
 		if *remaining == 0 {
 			return Message{}, ErrLimit
